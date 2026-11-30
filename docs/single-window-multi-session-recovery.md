@@ -524,3 +524,27 @@ approval, modify official settings, or register a production connector.
 No automatic fallback to shared-server writes based on version, a
 user-supplied socket, or a matching thread ID is permitted. Legacy IPC
 behavior stays unchanged until the new connector meets its release gates.
+
+### First live binding result
+
+At d8b025d the actual official IDE probe passed (52.39s).
+The earlier real-host run revealed config/read pipelined before the
+initialize response. The ledger now accepts recognized read-only
+requests in that handshake, but no resume or mutation until initialize
+succeeds. The actual exact resume created a binding; the private
+challenge on the live bridge returned current=true. The external
+synthetic second turn completed, and the original binding snapshot
+was fenced. This is observation on the private fixture channel, not
+an atomic cross-client submission lock.
+
+`src/sharedTurnAttempt.ts` adds a one-use dispatch boundary. It
+pins the observed binding and separately identified writer, checks
+the exact latest thread/Turn/status, invokes a mandatory final
+guard, and rechecks both generations immediately before calling the
+port. Errors before that call are known-unsent; any exception or
+malformed acceptance at/after it is delivery-unknown. A repeated
+call on the same attempt is rejected and no second route is tried.
+The port is an internal trusted-adapter seam, not an endpoint or
+configuration entry. These checks cannot replace broker-side
+arbitration of concurrent writers, real effective policy and user
+approval routing, or the existing controller's durable claim.
