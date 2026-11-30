@@ -385,3 +385,10 @@ waiting indefinitely on inherited handles. The Windows socket leaf is
 removed using its exact fixture path if the server has exited.
 These safeguards prevent recurrence of observed side effects; they are
 not an OS network sandbox and cannot prove absence of all outbound traffic.
+
+The first proxy initialize timed out because the proxy is a raw byte
+bridge, not a JSONL stdio adapter. The Unix socket control protocol uses
+HTTP Upgrade followed by WebSocket frames, as documented by App Server.
+The developer-only probe now validates the upgrade, masks client frames,
+bounds payloads, and handles fragmented server text and ping/pong. Its
+codec is tested separately; it is not a production replacement transport.

@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
-const readline = require("node:readline");
+const { createProbeWebSocket } = require("./probe-websocket.cjs");
 const assert = require("node:assert/strict");
 
 const TIMEOUT_MS = 12_000;
@@ -143,14 +143,13 @@ function proxy(binary, env, root, socket, label, requests) {
   const proc = childProcess(binary, ["app-server", "proxy", "--sock", socket], env, root);
   let nextId = 0;
   const pending = new Map();
-  const rl = readline.createInterface({ input: proc.child.stdout });
+  let socket;
   const rejectAll = error => {
     for (const item of pending.values()) { clearTimeout(item.timer); item.reject(error); }
     pending.clear();
   };
   proc.done.then(() => rejectAll(new Error("Proxy closed: " + proc.stderr)));
-  rl.on("line", line => {
-    if (line.length > 4 * 1024 * 1024) { rejectAll(new Error("Oversized response")); proc.child.kill(); return; }
+  const receive = line => {
     let message;
     try { message = JSON.parse(line); } catch { rejectAll(new Error("Invalid response JSON")); return; }
     if (message.method && message.id !== undefined) {
@@ -170,7 +169,16 @@ function proxy(binary, env, root, socket, label, requests) {
       item.reject(e);
     } else if (Object.hasOwn(message, "result")) item.resolve(message.result);
     else item.reject(new Error("Missing RPC result"));
+  };
+  socket = createProbeWebSocket(proc.child.stdout, proc.child.stdin, {
+    timeoutMs: TIMEOUT_MS,
+    onMessage: receive,
+    onError: error => { rejectAll(error); if (!proc.exited) proc.child.kill(); },
   });
+  // Observe the rejection immediately; initialize also awaits the same
+  // promise. This prevents a failed early handshake from going unhandled.
+  socket.ready.catch(() => {});
+  proc.done.then(() => socket.dispose());
   function request(method, params = {}) {
     assert(ALLOWED.has(method), "Method not permitted by isolated probe");
     assert(!proc.exited, "Proxy exited");
@@ -179,12 +187,14 @@ function proxy(binary, env, root, socket, label, requests) {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { pending.delete(id); reject(new Error(method + " timed out")); }, TIMEOUT_MS);
       pending.set(id, { resolve, reject, timer });
-      proc.child.stdin.write(JSON.stringify({ id, method, params }) + "\n");
+      try { socket.send(JSON.stringify({ id, method, params })); }
+      catch (error) { pending.delete(id); clearTimeout(timer); reject(error); }
     });
   }
   async function initialize() {
+    await socket.ready;
     await request("initialize", { clientInfo: { name: "codex-auto-resume-probe", title: "Isolated shared App Server probe", version: "0.0.1" } });
-    proc.child.stdin.write(JSON.stringify({ method: "initialized", params: {} }) + "\n");
+    socket.send(JSON.stringify({ method: "initialized", params: {} }));
   }
   return { proc, request, initialize };
 }
@@ -237,7 +247,7 @@ async function run(binary) {
   assert(typeof binary === "string" && path.isAbsolute(binary), "Pass the exact absolute path to the installed Codex executable");
   assert(fs.statSync(binary).isFile(), "Expected a regular executable file");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "car-"));
-  const report = { result: "FAIL", transport: "private_unix_socket", stage: "fixture_setup", requests: [], realConversationTargets: 0, turnRequests: 0 };
+  const report = { result: "FAIL", transport: "private_unix_socket_websocket", stage: "fixture_setup", requests: [], realConversationTargets: 0, turnRequests: 0 };
   let server, a, b;
   try {
     protectFixtureRoot(root);
