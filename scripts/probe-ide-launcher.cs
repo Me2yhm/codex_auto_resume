@@ -5,6 +5,21 @@ using System.Diagnostics;
 using System.IO;
 using System.Threading.Tasks;
 class FixtureLauncher {
+  // Small JSONL messages must cross both redirected pipes before EOF.
+  // CopyToAsync alone can leave a FileStream write buffered indefinitely.
+  static async Task Pump(Stream source, Stream destination, bool closeDestination) {
+    byte[] buffer = new byte[16384];
+    try {
+      for (;;) {
+        int count = await source.ReadAsync(buffer,0,buffer.Length);
+        if (count == 0) break;
+        await destination.WriteAsync(buffer,0,count);
+        await destination.FlushAsync();
+      }
+    } finally {
+      if (closeDestination) destination.Close();
+    }
+  }
   static int Main(string[] args) {
     try {
       string dir = AppDomain.CurrentDomain.BaseDirectory;
@@ -19,10 +34,9 @@ class FixtureLauncher {
       start.UseShellExecute=false; start.CreateNoWindow=true;
       start.RedirectStandardInput=true; start.RedirectStandardOutput=true; start.RedirectStandardError=true;
       using(var child=Process.Start(start)) {
-        var incoming=Console.OpenStandardInput().CopyToAsync(child.StandardInput.BaseStream)
-          .ContinueWith(t=> {try{child.StandardInput.Close();}catch{}});
-        var outgoing=child.StandardOutput.BaseStream.CopyToAsync(Console.OpenStandardOutput());
-        var errors=child.StandardError.BaseStream.CopyToAsync(Console.OpenStandardError());
+        var incoming=Pump(Console.OpenStandardInput(),child.StandardInput.BaseStream,true);
+        var outgoing=Pump(child.StandardOutput.BaseStream,Console.OpenStandardOutput(),false);
+        var errors=Pump(child.StandardError.BaseStream,Console.OpenStandardError(),false);
         child.WaitForExit();
         Task.WaitAll(new Task[]{outgoing,errors},3000);
         return child.ExitCode;
