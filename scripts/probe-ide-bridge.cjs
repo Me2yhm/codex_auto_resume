@@ -38,6 +38,15 @@ function rejectedConfigFields(config) {
       case "cli_auth_credentials_store": valid = value === "file"; break;
       case "check_for_update_on_startup": valid = value === false; break;
       case "mcp_servers": valid = value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0; break;
+      // Official IDE explicitly disables its Pages artifact tools in
+      // resume metadata. Accept denial-only records, never enablement
+      // or an approval policy. The fixture still has apps=false.
+      case "apps.connector_openai_pages.tools":
+        valid = value && typeof value === "object" && !Array.isArray(value) &&
+          Object.entries(value).every(([name,rule])=>/^chatgpt_space\.[a-z_]{1,80}$/.test(name) &&
+            rule && typeof rule === "object" && !Array.isArray(rule) &&
+            Object.keys(rule).length === 1 && rule.enabled === false);
+        break;
       case "features": valid = value && typeof value === "object" && !Array.isArray(value) &&
         Object.entries(value).every(([name,enabled])=>fixtureFeatures.has(name)&&enabled===false); break;
       default:

@@ -53,3 +53,12 @@ test("fixture resume accepts bounded personality/reasoning settings, not arbitra
   assert(!q({profile:"production"}));
   assert.deepEqual(rejectedConfigFields({model_reasoning_effort:"medium",sandbox_mode:"workspace-write",profile:"x"}),["sandbox_mode","profile"]);
 });
+
+test("fixture accepts Pages tool disablement only, never enablement or approval",()=>{
+  const key="apps.connector_openai_pages.tools";
+  assert.deepEqual(rejectedConfigFields({[key]:{"chatgpt_space.create_canvas":{enabled:false}}}),[]);
+  for(const value of [{"chatgpt_space.create_canvas":{enabled:true}},
+    {"chatgpt_space.create_canvas":{enabled:false,approval_mode:"auto"}},
+    {"other.connector":{enabled:false}},{"chatgpt_space.create_canvas":false},[]])
+    assert.deepEqual(rejectedConfigFields({[key]:value}),[key]);
+});
