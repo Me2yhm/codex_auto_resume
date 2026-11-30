@@ -140,6 +140,14 @@ async function main() {
   const pending = new Map();
   let socket;
   const write = message => process.stdout.write(JSON.stringify(message) + "\n");
+  const safeMethod=value=>typeof value==="string"&&/^[a-zA-Z0-9_/-]{1,100}$/.test(value)?value:"response_or_unknown";
+  function observe(direction,msg) {
+    const before=checkedLease&&binding.isCurrent(checkedLease);
+    if(direction==="server")binding.observeServer(msg);else binding.observeClient(msg);
+    if(before&&!binding.isCurrent(checkedLease)){
+      record({kind:"binding_invalidated",direction,method:safeMethod(msg.method??pending.get(msg.id)?.method)});
+    }
+  }
   function finish(error) {
     if (error) failed = true;
     binding.close();
@@ -157,7 +165,17 @@ async function main() {
       external.setFixtureId(cfg.fixtureId);
       const resumed=await external.request("thread/resume",{threadId:cfg.fixtureId,excludeTurns:true});
       assert.equal(resumed.thread?.id,cfg.fixtureId);
-      checkedLease=binding.capture(cfg.fixtureId);
+      // A second client's resume may emit asynchronous lifecycle
+      // notifications on the IDE stream. Finish fixture preparation
+      // before capturing the one-use attempt. Never retry a submitted
+      // or cancelled attempt, and keep every final fence unchanged.
+      const deadline=Date.now()+3000;
+      while(Date.now()<deadline){
+        const candidate=binding.capture(cfg.fixtureId);
+        if(!candidate)break;
+        await new Promise(resolve=>setTimeout(resolve,300));
+        if(binding.isCurrent(candidate)){checkedLease=candidate;break;}
+      }
       const current=Boolean(checkedLease&&binding.isCurrent(checkedLease));
       record({kind:"binding_check",nonce:challenge.nonce,current});
       if(current){
@@ -212,7 +230,7 @@ async function main() {
     onError: () => finish(true),
     onMessage(line) {
       const msg = JSON.parse(line);
-      binding.observeServer(msg);
+      observe("server",msg);
       if (msg.method && msg.id !== undefined) {
         record({ kind: "unexpected_server_request" }); finish(true); return;
       }
@@ -270,7 +288,7 @@ async function main() {
           pending.set(msg.id, { method: msg.method, exact: msg.params?.threadId === cfg.fixtureId });
         }
         record({ kind: "request", method: msg.method, exact: msg.params?.threadId === cfg.fixtureId });
-        binding.observeClient(msg);
+        observe("client",msg);
         socket.send(JSON.stringify(msg));
       } catch { finish(true); }
     });

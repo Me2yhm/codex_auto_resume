@@ -143,7 +143,8 @@ async function run(code,official){
         blockedMethods:[...new Set(events.filter(e=>e.kind==="blocked").map(e=>e.method))],
         rejectedResumeFields:[...new Set(events.filter(e=>e.kind==="blocked"&&e.method==="thread/resume").flatMap(e=>e.rejectedFields??[]))],
         rejectedConfigFields:[...new Set(events.filter(e=>e.kind==="blocked"&&e.method==="thread/resume").flatMap(e=>e.rejectedConfigFields??[]))],
-        completionCount:events.filter(e=>e.kind==="completion"&&e.exact&&e.status==="completed").length};
+        completionCount:events.filter(e=>e.kind==="completion"&&e.exact&&e.status==="completed").length,
+        bindingInvalidations:events.filter(e=>e.kind==="binding_invalidated").map(e=>({direction:e.direction,method:e.method}))};
     }catch{}
     report.fixtureModelRequests=model?.state.accepted??0;report.fixtureRejectedRequests=model?.state.rejected??0;
     if(model)try{await model.close();}catch{report.cleanup="model_exit_unconfirmed";report.result="FAIL";}
