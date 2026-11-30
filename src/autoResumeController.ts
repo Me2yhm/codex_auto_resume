@@ -223,6 +223,72 @@ export class AutoResumeController implements vscode.Disposable {
   }
 
   /**
+   * Inspect the actual VS Code host and storage boundary without starting
+   * an App Server, reading conversation history, writing state or using IPC.
+   */
+  async diagnoseHostIsolation(): Promise<void> {
+    const fingerprint = (kind: string, value: string): string =>
+      createHash("sha256").update(kind + "\\0" + value).digest("hex").slice(0, 24);
+    const uriIdentity = (uri: vscode.Uri): string =>
+      JSON.stringify([uri.scheme, uri.authority ?? "", process.platform === "win32"
+        ? path.normalize(uri.fsPath).toLowerCase() : path.normalize(uri.fsPath)]);
+    const folders = (vscode.workspace.workspaceFolders ?? []).map(folder => uriIdentity(folder.uri)).sort();
+    const file = vscode.workspace.workspaceFile;
+    const identity = file ? uriIdentity(file) : JSON.stringify(folders);
+    const tabs = this.windowConversationIds();
+    const official = vscode.extensions?.getExtension("openai.chatgpt");
+    let state: Record<string, unknown>;
+    try {
+      const snapshot = this.sharedState?.read();
+      const saved = snapshot?.state ?? readRecoveryState(this.context.workspaceState);
+      const records = [...(saved.armed ? [saved.armed] : []), ...(saved.pending ? [saved.pending] : []), ...saved.backlog];
+      state = {
+        status: this.stateWriteFailed ? "write_uncertain" : "readable",
+        persistedSharedSnapshot: snapshot?.persisted ?? false,
+        revisionFingerprint: snapshot?.persisted ? fingerprint("revision", snapshot.revision) : null,
+        armed: Boolean(saved.armed), pending: Boolean(saved.pending), backlogCount: saved.backlog.length,
+        scopedCount: records.filter(record => record.windowScoped).length,
+        visibleEditorMatches: records.filter(record => tabs.has(record.threadId.toLowerCase())).length,
+        dispatchPendingCount: [saved.armed, ...saved.backlog].filter(record => record?.dispatchPending).length,
+        trackedCount: [saved.armed, ...saved.backlog].filter(record => record?.resumeTurnId).length,
+      };
+    } catch {
+      state = { status: "invalid_or_unavailable" };
+    }
+    const report = {
+      note: "READ-ONLY HOST METADATA. No conversation contents, raw paths or full thread IDs. No App Server, IPC or quota request is started by this command.",
+      host: {
+        platform: process.platform, extensionHostPid: process.pid, remoteName: vscode.env?.remoteName ?? null,
+        extensionVersion: this.context.extension?.packageJSON?.version ?? "unknown",
+        officialCodexAvailable: Boolean(official), officialCodexVersion: official?.packageJSON?.version ?? null,
+        enabled: this.enabled(),
+      },
+      workspace: {
+        kind: file ? (file.scheme === "untitled" ? "untitled" : "workspace_file") : folders.length ? "folder" : "empty",
+        folderCount: folders.length,
+        identityFingerprint: folders.length || file ? fingerprint("workspace", identity) : null,
+        folderSetFingerprint: fingerprint("folders", JSON.stringify(folders)),
+        storageMode: this.sharedState ? "shared_workspace_file" : "memento_only",
+        workspaceStorageFingerprint: this.context.storageUri ? fingerprint("storage", uriIdentity(this.context.storageUri)) : null,
+        globalStorageFingerprint: fingerprint("global-storage", uriIdentity(this.context.globalStorageUri)),
+      },
+      window: {
+        codexEditorCount: tabs.size,
+        exactEditorEvidenceAvailable: tabs.size > 0,
+        sidebarOwnership: "not_established",
+      },
+      recoveryState: state,
+      interpretation: [
+        "Compare storage fingerprints only within the same machine and VS Code profile. Equal folder sets do not imply equal workspace identities or shared recovery storage.",
+        "A Codex custom-editor tab establishes exact editor evidence, not proof of sidebar ownership or IPC owner availability.",
+        "Different workspace storage paths have independent recovery queues; the same-host global dispatch fence is a separate mechanism.",
+      ],
+    };
+    const doc = await vscode.workspace.openTextDocument({ language: "json", content: JSON.stringify(report, null, 2) });
+    await vscode.window.showTextDocument(doc, { preview: true });
+  }
+
+  /**
    * Passive, metadata-only diagnosis of why a quota-failed conversation was
    * not Armed. Never changes persisted recovery state or sends a message.
    * No raw prompt, question, cwd, credential, log text or full thread ID is
@@ -250,17 +316,16 @@ export class AutoResumeController implements vscode.Disposable {
         extensionVersion: this.context.extension?.packageJSON?.version ?? "unknown",
         enabled: this.enabled(),
       },
-      recoveryState: {
-        armed: Boolean(this.armed()),
-        pendingQuotaCandidate: Boolean(this.pendingQuotaCandidate()),
-        backlogCount: 0,
-      },
+      recoveryState: { armed: null, pendingQuotaCandidate: null, backlogCount: null },
       quota: { status: "not_checked" },
       scans: [],
       interpretation: [],
     };
     try {
-      report.recoveryState.backlogCount = this.backlog().length;
+      const state = this.recoveryState();
+      report.recoveryState.armed = Boolean(state.armed);
+      report.recoveryState.pendingQuotaCandidate = Boolean(state.pending);
+      report.recoveryState.backlogCount = state.backlog.length;
     } catch {
       report.recoveryState.backlog = "invalid_saved_state";
     }

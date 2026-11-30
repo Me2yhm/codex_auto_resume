@@ -227,3 +227,34 @@ is reported as uncertain (the snapshot may already be committed), leaving
 the lock intact rather than claiming a safe rollback. Repeated quota
 failure with no exhausted-window reset timestamp first persists the exact
 pending Turn, then promotes it on an independent account observation.
+
+## Real Windows host probe (2026-11-30)
+
+Candidate d724419 installed into a temporary VS Code 1.148.0 profile
+(extension host Node 24.22.1), with automatic recovery and Primer disabled
+and official Codex absent. All 18 candidate commands registered.
+A separate probe extension exercised the candidate's packaged
+SharedRecoveryStore with its real ExtensionContext and synthetic legacy
+records: migration, preserved approval metadata, restart with a different
+host PID and unchanged committed revision, and independent workspace B
+all passed. No real account or conversation was used.
+
+Normal (non-test-mode) launch also read the migrated snapshot. A second
+CLI `--new-window` for the same folder did not create another host in
+the observed configuration. The built-in duplicate-workspace command
+did create a second host with the same folder but a distinct untitled
+workspace identity and storage path; the duplicate did not inherit the
+queue. Global storage was the same. Do not equate identical cwd/folders
+with identical workspace storage, and do not merge queues across distinct
+workspace identities just from folder equality. Concurrent exact-storage
+CAS remains verified by Node process tests, not by this VS Code duplicate
+window experiment.
+
+The new Diagnose Host Isolation command reports hashes of actual
+Auto Resume storage paths and workspace identity, same-host global storage,
+and visible editor counts without invoking App Server, IPC or quota calls.
+Use it in real Local/SSH windows to establish the scope before testing
+recovery. The installed official Codex 26.1120.50957 manifest did not
+expose a window-local sidebar enumeration command; no matching log
+samples were available from the inspected log locations. Pure-sidebar
+automatic discovery and native IPC ownership still require evidence.

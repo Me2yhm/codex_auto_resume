@@ -209,6 +209,7 @@ For Remote SSH workspaces, install both extensions on the **SSH remote** side.
 
 ### Diagnostics
 
+- `Codex Auto Resume: Diagnose Host Isolation (Read-Only)` compares actual workspace identity and storage fingerprints, editor-tab counts and saved recovery metadata without starting Codex, making quota requests or sending IPC. Equal directory sets do not imply a shared workspace queue. Compare fingerprints within the same machine/profile.
 - `Codex Auto Resume: Test Official UI IPC Bridge`
 - `Codex Auto Resume: Diagnose Official Codex Integration`
 - `Codex Auto Resume: Test Official Submit Bridge (Legacy)`

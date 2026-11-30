@@ -225,3 +225,44 @@ test("targeted diagnosis rejects invalid IDs before any App Server request or st
   assert.equal(h.state.updates.length, 0);
   assert.equal(h.sends.length, 0);
 });
+
+test("host isolation diagnostic exposes only storage fingerprints and counts without RPC, send or write", async t => {
+  const h = createRemoteHarness(t);
+  const key = "codexAutoResume.armed";
+  await h.state.update(key, {threadId:TARGET,cwd:"/workspace",armedAtMs:NOW,resetAtMs:NOW+1000,
+    reason:"usageLimitExceeded",interruptedTurnId:"SECRET_TURN",windowScoped:true});
+  const before = h.state.updates.length;
+  await h.controller.diagnoseHostIsolation();
+  const raw = h.previews.at(-1).content;
+  const report = JSON.parse(raw);
+  assert.equal(report.host.remoteName,"ssh-remote");
+  assert.equal(report.workspace.storageMode,"memento_only");
+  assert.equal(report.workspace.kind,"folder");
+  assert.equal(report.window.codexEditorCount,1);
+  assert.equal(report.window.sidebarOwnership,"not_established");
+  assert.equal(report.recoveryState.armed,true);
+  assert.equal(report.recoveryState.visibleEditorMatches,1);
+  assert.equal(report.recoveryState.scopedCount,1);
+  assert.equal(report.recoveryState.status,"readable");
+  for (const secret of [TARGET,"/workspace","SECRET_TURN","/unused-test-storage"]) assert.equal(raw.includes(secret),false);
+  assert.equal(h.requests.length,0);
+  assert.equal(h.clients.length,0);
+  assert.equal(h.sends.length,0);
+  assert.equal(h.state.updates.length,before);
+});
+
+test("host and monitoring diagnostics remain usable on invalid recovery state", async t => {
+  const h = createRemoteHarness(t);
+  await h.state.update("codexAutoResume.recoveryState.v1",{schemaVersion:999,backlog:[],secret:"SECRET_STATE"});
+  const before=h.state.updates.length;
+  await h.controller.diagnoseHostIsolation();
+  assert.equal(JSON.parse(h.previews.at(-1).content).recoveryState.status,"invalid_or_unavailable");
+  assert.equal(h.requests.length,0);
+  await h.controller.diagnoseMonitoring();
+  const report=JSON.parse(h.previews.at(-1).content);
+  assert.equal(report.recoveryState.backlog,"invalid_saved_state");
+  assert.equal(report.recoveryState.armed,null);
+  assert.equal(h.sends.length,0);
+  assert.equal(h.state.updates.length,before);
+  assert.ok(h.previews.every(doc=>!doc.content.includes("SECRET_STATE")));
+});

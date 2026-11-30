@@ -32,6 +32,7 @@
     "onCommand:codexAutoResume.disable",
     "onCommand:codexAutoResume.status",
     "onCommand:codexAutoResume.diagnoseMonitoring",
+    "onCommand:codexAutoResume.diagnoseHostIsolation",
     "onCommand:codexAutoResume.diagnoseExactThread",
     "onCommand:codexAutoResume.enrollRecoveryConversation",
     "onCommand:codexAutoResume.resumeNow",
@@ -61,6 +62,10 @@
       {
         "command": "codexAutoResume.status",
         "title": "Codex Auto Resume: Show Status"
+      },
+      {
+        "command": "codexAutoResume.diagnoseHostIsolation",
+        "title": "Codex Auto Resume: Diagnose Host Isolation (Read-Only)"
       },
       {
         "command": "codexAutoResume.diagnoseMonitoring",
