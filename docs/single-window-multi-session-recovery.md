@@ -548,3 +548,42 @@ The port is an internal trusted-adapter seam, not an endpoint or
 configuration entry. These checks cannot replace broker-side
 arbitration of concurrent writers, real effective policy and user
 approval routing, or the existing controller's durable claim.
+
+### Guarded native fixture result
+
+At 3b71737 the actual official VS Code 1.148.0 / Codex 26.1120.50957
+shared IDE fixture passed two independent runs (51.80s and 50.84s).
+The compiled binding and SharedTurnAttempt execute in the bridge
+process. A second external client explicitly connects to the same
+private fixture server, resumes only the synthetic thread, and reads
+its exact latest Turn. The one-use attempt verifies the pinned IDE
+binding, writer generation and fixed synthetic baseline, invokes the
+fixture authorization guard and submits once. Each successful run
+observed exactly two completed turns, two loopback model requests,
+the exact second completion at the official stdio boundary, a fenced
+prior binding, no real conversation targets, and complete fixture
+cleanup. A warning notification fenced the prior snapshot after
+submission. It was not interpreted as a new user turn or an approval.
+
+The first native guarded run cancelled before startTurn because
+the subscription revision changed during the external read. Its
+report contained zero guarded startTurn requests and one fixture
+model request. The fixture now separates external connection/resume
+preparation from the attempt, observes a short stable binding before
+capturing it, and records the method of any subsequent invalidation.
+This does not weaken the final checks, retry cancelled attempts, or
+provide an atomic server-side compare-and-send.
+
+Final Windows regression: 496 tests, 495 passed, zero failures,
+one existing symlink-permission skip. Five repeat runs of the 14
+new binding and dispatch tests: 70/70 passed. git diff --check passed.
+The production controller, settings and installed extension are
+unchanged. This is a candidate transport primitive exercised on a
+synthetic completed baseline, not a real quota recovery. Neither
+the fixture generation IDs nor a subscription digest authenticate
+an arbitrary external endpoint. The next production integration
+requires an actual managed per-window channel identity, lifecycle
+and concurrent-writer arbitration, effective settings and approval
+routing verification, and integration with the existing durable
+claim. Rendered Webview synchronization and Remote SSH remain
+unverified. No production adapter is enabled.
