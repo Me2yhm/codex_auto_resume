@@ -364,3 +364,10 @@ Do not automatically start/restart a daemon, redirect the official IDE
 executable, or resume a real work thread merely because the installed
 CLI supports a shared socket. Any such migration requires separate
 explicitly authorized integration and genuine same-server evidence.
+
+The first Windows probe failed before RPC initialization: the server
+rejected the inherited temporary directory ACL as non-private. The probe
+now restricts only its freshly created empty fixture directory to the
+current Windows SID and verifies that ACL before launching. On Unix it
+sets the directory mode to 0700. It does not weaken the server privacy
+check or modify any pre-existing directory permissions.

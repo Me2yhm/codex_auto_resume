@@ -5,7 +5,7 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { spawn } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const readline = require("node:readline");
 const assert = require("node:assert/strict");
 
@@ -52,8 +52,46 @@ function isolatedEnvironment(root, source = process.env) {
   return env;
 }
 
+/** Protect ONLY a directory freshly created by this process. Windows
+ * mkdtemp inherits ACLs; the app-server refuses a non-private socket dir.
+ * Install an explicit user-only ACL rather than relaxing that check.
+ * No existing home, service directory or production ACL is modified. */
+function protectFixtureRoot(root) {
+  const stat = fs.lstatSync(root);
+  assert(stat.isDirectory() && !stat.isSymbolicLink(), "Fixture root is not a directory");
+  assert.equal(fs.readdirSync(root).length, 0, "Fixture root must be empty");
+  if (process.platform !== "win32") {
+    fs.chmodSync(root, 0o700);
+    return;
+  }
+  const systemRoot = process.env.SystemRoot || process.env.WINDIR;
+  assert(systemRoot && path.isAbsolute(systemRoot), "Missing Windows system directory");
+  const shell = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const command = [
+    "$ErrorActionPreference='Stop'",
+    "$root=$env:CAR_PRIVATE_FIXTURE_ROOT",
+    "$sid=[System.Security.Principal.WindowsIdentity]::GetCurrent().User",
+    "$acl=New-Object System.Security.AccessControl.DirectorySecurity",
+    "$acl.SetOwner($sid)",
+    "$acl.SetAccessRuleProtection($true,$false)",
+    "$rule=New-Object System.Security.AccessControl.FileSystemAccessRule($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow')",
+    "$acl.SetAccessRule($rule)",
+    "Set-Acl -LiteralPath $root -AclObject $acl",
+    "$actual=Get-Acl -LiteralPath $root",
+    "if(!$actual.AreAccessRulesProtected){throw 'Fixture ACL inheritance not disabled'}",
+    "$rules=@($actual.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier]))",
+    "if($rules.Count -ne 1 -or $rules[0].IdentityReference.Value -ne $sid.Value -or $rules[0].AccessControlType -ne 'Allow'){throw 'Fixture ACL not private'}",
+  ].join("; ");
+  const child = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-Command", command], {
+    env: { ...process.env, CAR_PRIVATE_FIXTURE_ROOT: root },
+    windowsHide: true, shell: false, encoding: "utf8", timeout: TIMEOUT_MS,
+  });
+  if (child.error || child.status !== 0) throw new Error("Fixture ACL setup failed");
+}
+
 function classify(message) {
   const text = String(message);
+  if (/socket directory is not private|fixture acl/i.test(text)) return "socket_directory_not_private";
   if (/active writer|another writer/i.test(text)) return "writer_conflict";
   if (/10050|dead network|network.*down/i.test(text)) return "socket_network_unavailable";
   if (/not supported|unsupported|not implemented/i.test(text)) return "unsupported";
@@ -146,12 +184,14 @@ async function run(binary) {
   assert(typeof binary === "string" && path.isAbsolute(binary), "Pass the exact absolute path to the installed Codex executable");
   assert(fs.statSync(binary).isFile(), "Expected a regular executable file");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "car-"));
-  const env = isolatedEnvironment(root);
-  const socket = path.join(root, "probe.sock");
-  fs.writeFileSync(path.join(env.CODEX_HOME, "config.toml"), CONFIG, { mode: 0o600, flag: "wx" });
-  const report = { result: "FAIL", transport: "private_unix_socket", stage: "startup", requests: [], realConversationTargets: 0, turnRequests: 0 };
+  const report = { result: "FAIL", transport: "private_unix_socket", stage: "fixture_setup", requests: [], realConversationTargets: 0, turnRequests: 0 };
   let server, a, b;
   try {
+    protectFixtureRoot(root);
+    const env = isolatedEnvironment(root);
+    const socket = path.join(root, "probe.sock");
+    fs.writeFileSync(path.join(env.CODEX_HOME, "config.toml"), CONFIG, { mode: 0o600, flag: "wx" });
+    report.stage = "startup";
     server = childProcess(binary, ["app-server", "--listen", "unix://" + socket], env, root);
     server.child.stdout.resume();
     // Never connect to the default control socket. Wait only for the

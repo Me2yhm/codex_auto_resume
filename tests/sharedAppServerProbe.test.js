@@ -28,6 +28,8 @@ test("shared app-server experiment isolates user homes, auth and proxy environme
 test("shared app-server experiment sanitizes transport failure categories", () => {
   assert.equal(classify("a socket operation encountered a dead network (os error 10050)"), "socket_network_unavailable");
   assert.equal(classify("already has an active writer"), "writer_conflict");
+  assert.equal(classify("socket directory is not private to the current user"), "socket_directory_not_private");
+  assert.equal(classify("Fixture ACL setup failed"), "socket_directory_not_private");
   assert.equal(classify("C:\\private\\file EPERM secret"), "permission_denied");
   assert.equal(classify("arbitrary secret"), "other");
 });
