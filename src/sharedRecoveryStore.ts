@@ -68,6 +68,12 @@ function isContention(error: unknown): boolean {
   return ["ENOENT", "EEXIST", "ENOTEMPTY", "EPERM", "EACCES", "EBUSY"].includes(code(error) ?? "");
 }
 
+function isSharingViolation(error: unknown): boolean {
+  return ["EPERM", "EACCES", "EBUSY"].includes(code(error) ?? "");
+}
+
+const RELEASE_SLEEP = new Int32Array(new SharedArrayBuffer(4));
+
 /**
  * Workspace-local authoritative snapshot; independent extension hosts with
  * the same VS Code storageUri share this store. All writers perform a
@@ -156,7 +162,11 @@ export class SharedRecoveryStore {
     let owner: LockOwner;
     try { owner = JSON.parse(fs.readFileSync(path.join(this.lockDir, "owner.json"), "utf8")); }
     catch (error) {
-      if (code(error) === "ENOENT" && !entry(this.lockDir)) throw new RecoveryStateConflict("Recovery writer released its lock");
+      // The canonical directory may have been released and replaced between
+      // lstat and read. Never infer a free lock from this observation.
+      if (code(error) === "ENOENT" || isSharingViolation(error)) {
+        throw new RecoveryStateConflict("Recovery writer owner temporarily unavailable");
+      }
       throw error;
     }
     if (!owner || !Number.isInteger(owner.pid) || owner.pid <= 0 ||
@@ -183,9 +193,23 @@ export class SharedRecoveryStore {
    * checks that watermark AFTER proving the old PID dead. If the owner died
    * mid-compaction, the nonempty destination still fences delayed contenders. */
   private releaseWriter(owner: LockOwner): void {
-    if (this.readOwner().token !== owner.token) throw new Error("Recovery writer ownership changed");
     const retired = path.join(this.directory, "retired-" + owner.token);
-    fs.renameSync(this.lockDir, retired);
+    // On Windows a contender briefly reading owner.json can block renaming
+    // the directory. The snapshot might already be committed, so do not
+    // report a normal CAS conflict or delete the canonical lock. Retry only
+    // sharing violations, checking ownership each time, with bounded wait.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        if (this.readOwner().token !== owner.token) throw new Error("Recovery writer ownership changed");
+        fs.renameSync(this.lockDir, retired);
+        break;
+      } catch (error) {
+        const retryable = isSharingViolation(error) || error instanceof RecoveryStateConflict;
+        if (!retryable) throw error;
+        if (attempt >= 7) throw new Error("Recovery writer release could not be verified; snapshot may already be committed and lock is preserved", { cause: error });
+        Atomics.wait(RELEASE_SLEEP, 0, 0, Math.min(5 * (attempt + 1), 25));
+      }
+    }
     const filename = path.join(this.directory, "released-" + owner.session + ".json");
     const temporary = path.join(this.directory, ".released-" + owner.token + ".tmp");
     try {

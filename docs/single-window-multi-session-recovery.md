@@ -219,3 +219,11 @@ an exact editor is pinned to that editor scope before awaiting history;
 a different visible editor is affirmative contrary evidence. The no-tab
 legacy sidebar-only fallback still lacks a native window identity and
 is not a solution for pure-sidebar multi-window discovery.
+
+Windows readers may briefly block the writer-directory rename during
+normal release. The releasing process verifies its owner token and
+retries sharing violations with bounded local waits. Persistent failure
+is reported as uncertain (the snapshot may already be committed), leaving
+the lock intact rather than claiming a safe rollback. Repeated quota
+failure with no exhausted-window reset timestamp first persists the exact
+pending Turn, then promotes it on an independent account observation.

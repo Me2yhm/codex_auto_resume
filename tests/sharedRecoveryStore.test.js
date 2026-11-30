@@ -226,7 +226,8 @@ test("four independent processes retry revision conflicts without dropping any o
     child.on("error",reject);
     child.on("exit",code=>code===0?resolve():reject(new Error("child exit "+code+": "+errors)));
   }));
-  await Promise.all(workers);
+  const outcomes = await Promise.allSettled(workers);
+  assert.deepEqual(outcomes.filter(result => result.status !== "fulfilled"), []);
   const entries = store.read().state.backlog;
   assert.equal(entries.length,24);
   assert.equal(new Set(entries.map(entry=>entry.threadId)).size,24);
@@ -330,8 +331,11 @@ test("two window controllers recover different queued conversations using shared
     now += 60000;
     turns.get(A).unshift({ ...failed(A), id: "second-quota-" + A });
     await reopened.tick();
-    assert.equal(store.read().state.armed.interruptedTurnId, "second-quota-" + A);
+    // With quota already available there is no exhausted-window reset
+    // timestamp; discovery records the exact pending interruption first.
+    assert.equal(store.read().state.pending.turnId, "second-quota-" + A, reopened.logs.join("\n"));
     await reopened.tick();
+    assert.equal(store.read().state.armed.interruptedTurnId, "second-quota-" + A, reopened.logs.join("\n"));
     assert.deepEqual(deliveries, [B, A]);
     now += 10000;
     await reopened.tick();
@@ -340,4 +344,47 @@ test("two window controllers recover different queued conversations using shared
   } finally {
     for (const h of windows) { await h.controller.recovery.clear().catch(() => {}); h.dispose(); }
   }
+});
+
+test("transient Windows sharing violations during release retry without losing the committed revision", async t => {
+  const { dir } = await fixture(t);
+  const store = new SharedRecoveryStore(dir, legacy());
+  const initial = store.read();
+  const rename = fsSync.renameSync;
+  let failures = 0;
+  const mock = t.mock.method(fsSync, "renameSync", (from, to) => {
+    if (path.basename(from) === "writer.lock" && failures < 2) {
+      failures++;
+      throw Object.assign(new Error("sharing violation"), { code: "EPERM" });
+    }
+    return rename(from, to);
+  });
+  const committed = store.commit(initial.revision, { ...initial.state, backlog: [] });
+  mock.mock.restore();
+  assert.equal(failures, 2);
+  assert.equal(store.read().revision, committed.revision);
+  assert.ok(!(await fs.readdir(dir)).includes("writer.lock"));
+});
+
+test("persistent lock release denial reports uncertainty and retains the committed snapshot and lock", async t => {
+  const { dir } = await fixture(t);
+  const store = new SharedRecoveryStore(dir, legacy());
+  const initial = store.read();
+  const rename = fsSync.renameSync;
+  let failures = 0;
+  const mock = t.mock.method(fsSync, "renameSync", (from, to) => {
+    if (path.basename(from) === "writer.lock") {
+      failures++;
+      throw Object.assign(new Error("sharing violation"), { code: "EPERM" });
+    }
+    return rename(from, to);
+  });
+  assert.throws(() => store.commit(initial.revision, { ...initial.state, backlog: [] }), /snapshot may already be committed/);
+  mock.mock.restore();
+  assert.equal(failures, 8);
+  const observed = store.read();
+  assert.notEqual(observed.revision, initial.revision);
+  assert.deepEqual(observed.state.backlog, []);
+  assert.ok((await fs.readdir(dir)).includes("writer.lock"));
+  assert.throws(() => store.commit(observed.revision, initial.state), RecoveryStateConflict);
 });
