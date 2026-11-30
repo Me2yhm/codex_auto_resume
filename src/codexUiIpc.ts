@@ -16,6 +16,7 @@ interface IpcResponse {
 }
 
 interface PendingRequest {
+  method: string;
   resolve: (value: IpcResponse) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
@@ -105,8 +106,9 @@ export class CodexUiIpcClient implements vscode.Disposable {
   private readonly pending = new Map<string, PendingRequest>();
 
   constructor(
-    private readonly output: vscode.OutputChannel,
+    private readonly output: Pick<vscode.OutputChannel, "appendLine">,
     private readonly socketPath = resolveCodexUiIpcSocketPath(),
+    private readonly readOnly = false,
   ) {}
 
   async connect(): Promise<void> {
@@ -128,12 +130,24 @@ export class CodexUiIpcClient implements vscode.Disposable {
         cleanup();
         reject(error);
       };
+      const onClose = (): void => {
+        cleanup();
+        reject(new Error("Codex UI IPC closed before connection."));
+      };
+      const timeout = this.readOnly ? setTimeout(() => {
+        cleanup();
+        socket.destroy();
+        reject(new Error("Codex UI IPC connection timed out."));
+      }, DEFAULT_TIMEOUT_MS) : undefined;
       const cleanup = (): void => {
+        if (timeout) clearTimeout(timeout);
         socket.off("connect", onConnect);
         socket.off("error", onError);
+        socket.off("close", onClose);
       };
       socket.once("connect", onConnect);
       socket.once("error", onError);
+      socket.once("close", onClose);
     });
 
     const initialized = await this.request(
@@ -145,7 +159,9 @@ export class CodexUiIpcClient implements vscode.Disposable {
     );
     const result = asRecord(initialized.result);
     const assigned = typeof result?.clientId === "string" ? result.clientId : undefined;
-    if (!assigned) throw new Error("Codex UI IPC initialize response did not include clientId.");
+    if (!assigned || (this.readOnly && (assigned.length > 256 || !assigned.trim()))) {
+      throw new Error("Codex UI IPC initialize response did not include a valid clientId.");
+    }
     this.clientId = assigned;
     this.output.appendLine(`[ui-ipc] initialized as ${assigned}`);
   }
@@ -159,6 +175,10 @@ export class CodexUiIpcClient implements vscode.Disposable {
         { hostId: "local", conversationId: threadId },
       );
       const owner = response.handledByClientId;
+      if (this.readOnly && (typeof owner !== "string" || !owner.trim() || owner.length > 256 ||
+          owner === this.clientId || owner === INITIALIZING_CLIENT_ID)) {
+        throw new Error("Codex UI IPC owner response did not contain a valid independent owner.");
+      }
       if (owner) this.output.appendLine(`[ui-ipc] owner for ${threadId}: ${owner}`);
       return owner;
     } catch (error) {
@@ -177,6 +197,7 @@ export class CodexUiIpcClient implements vscode.Disposable {
     knownOwnerClientId?: string,
     overrides: CodexTurnStartOverrides = {},
   ): Promise<void> {
+    if (this.readOnly) throw new Error("Turn submission is disabled on a read-only Codex UI IPC connection.");
     const attachments = overrides.attachments ?? [];
     if (attachments.length > 0) {
       if (versions.supportsPastedTextAttachments !== true) {
@@ -236,6 +257,9 @@ export class CodexUiIpcClient implements vscode.Disposable {
     targetClientId?: string,
     timeoutMs = DEFAULT_TIMEOUT_MS,
   ): Promise<IpcResponse> {
+    if (this.readOnly && !["initialize", "thread-owner-discovery"].includes(method)) {
+      throw new Error("Unsupported request on a read-only Codex UI IPC connection.");
+    }
     const socket = this.socket;
     if (!socket || socket.destroyed) throw new Error("Codex UI IPC socket is not connected.");
 
@@ -256,7 +280,7 @@ export class CodexUiIpcClient implements vscode.Disposable {
         this.pending.delete(requestId);
         reject(new Error(`Codex UI IPC request timed out: ${method}`));
       }, timeoutMs + 250);
-      this.pending.set(requestId, { resolve, reject, timer });
+      this.pending.set(requestId, { method, resolve, reject, timer });
 
       try {
         socket.write(encodeFrame(frame));
@@ -272,7 +296,7 @@ export class CodexUiIpcClient implements vscode.Disposable {
     this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
     while (this.buffer.length >= 4) {
       const length = this.buffer.readUInt32LE(0);
-      if (length <= 0 || length > MAX_FRAME_BYTES) {
+      if (length <= 0 || length > (this.readOnly ? 1024 * 1024 : MAX_FRAME_BYTES)) {
         this.onSocketError(new Error(`Invalid Codex UI IPC frame length: ${length}`));
         return;
       }
@@ -314,6 +338,11 @@ export class CodexUiIpcClient implements vscode.Disposable {
     clearTimeout(pending.timer);
     this.pending.delete(record.requestId);
     const response = record as unknown as IpcResponse;
+    if (this.readOnly && (!["success", "error"].includes(response.resultType) ||
+        (response.method !== undefined && response.method !== pending.method))) {
+      pending.reject(new Error("Invalid Codex UI IPC response for read-only request."));
+      return;
+    }
     if (response.resultType === "error") {
       pending.reject(new CodexUiIpcRequestError(response.error ?? "unknown-error", response.method ?? "request"));
       return;
@@ -324,6 +353,7 @@ export class CodexUiIpcClient implements vscode.Disposable {
   private onSocketError(error: Error): void {
     this.output.appendLine(`[ui-ipc] socket error: ${error.message}`);
     this.rejectAll(error);
+    if (this.readOnly && this.socket && !this.socket.destroyed) this.socket.destroy();
   }
 
   private onSocketClose(): void {
@@ -354,4 +384,72 @@ function encodeFrame(value: unknown): Buffer {
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
   return value as Record<string, unknown>;
+}
+
+export const OWNER_PROBE_MAX_TARGETS = 6;
+const CONVERSATION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export type OwnerProbeStatus = "owner_found" | "no_owner" | "unavailable" | "not_queried";
+export interface OwnerProbeRow {
+  status: OwnerProbeStatus;
+  ownerFingerprint?: string;
+}
+export interface OwnerProbeResult {
+  status: "ready" | "official_missing" | "protocol_unavailable" | "no_targets" | "invalid_targets" | "transport_unavailable";
+  ownerDiscoveryVersion?: number;
+  rows: OwnerProbeRow[];
+}
+
+/** Read-only diagnostics do not require a known start-turn protocol or
+ * surface the official UI. They never return or log raw client IDs,
+ * conversation IDs, transport paths or upstream error messages. */
+export async function probeCodexUiOwners(
+  threadIds: readonly string[],
+  socketPath?: string,
+): Promise<OwnerProbeResult> {
+  const unqueried = (): OwnerProbeRow[] => threadIds.map(() => ({ status: "not_queried" }));
+  if (threadIds.length > OWNER_PROBE_MAX_TARGETS ||
+      threadIds.some(id => !CONVERSATION_UUID.test(id)) ||
+      new Set(threadIds.map(id => id.toLowerCase())).size !== threadIds.length) {
+    return { status: "invalid_targets", rows: [] };
+  }
+  const extension = vscode.extensions?.getExtension("openai.chatgpt");
+  if (!extension) return { status: "official_missing", rows: unqueried() };
+  if (!threadIds.length) return { status: "no_targets", rows: [] };
+  let version: number;
+  try {
+    const main = extension.packageJSON?.main;
+    if (typeof main !== "string" || !main) throw new Error("Missing official bundle");
+    version = extractMethodVersion(fs.readFileSync(path.resolve(extension.extensionPath, main), "utf8"),
+      "thread-owner-discovery");
+    if (!Number.isSafeInteger(version) || version < 0) throw new Error("Invalid owner protocol version");
+  } catch {
+    return { status: "protocol_unavailable", rows: unqueried() };
+  }
+
+  const rows: OwnerProbeRow[] = unqueried();
+  // Intentionally discard even the normal IPC client's diagnostic logs.
+  const ipc = new CodexUiIpcClient({ appendLine() {} }, socketPath, true);
+  try {
+    await ipc.connect();
+    for (let i = 0; i < threadIds.length; i++) {
+      try {
+        const owner = await ipc.discoverOwner(threadIds[i], version);
+        rows[i] = owner === undefined ? { status: "no_owner" } : {
+          status: "owner_found",
+          ownerFingerprint: crypto.createHash("sha256").update("codex-ipc-owner\\0" + owner).digest("hex").slice(0, 24),
+        };
+      } catch {
+        rows[i] = { status: "unavailable" };
+        // A protocol/transport failure is not a negative ownership result.
+        // Stop rather than reconnecting or repeating queries on a bad peer.
+        return { status: "transport_unavailable", ownerDiscoveryVersion: version, rows };
+      }
+    }
+    return { status: "ready", ownerDiscoveryVersion: version, rows };
+  } catch {
+    return { status: "transport_unavailable", ownerDiscoveryVersion: version, rows };
+  } finally {
+    ipc.dispose();
+  }
 }

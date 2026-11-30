@@ -298,3 +298,50 @@ test("direct IPC client rejects attachments unless the exact inspected UI protoc
   }), error => error.code === "pasted-text-attachments-unsupported");
   assert.equal(h.frames.length, 0);
 });
+
+const OWNER_PROBE_A = "11111111-1111-4111-8111-111111111111";
+const OWNER_PROBE_B = "22222222-2222-4222-8222-222222222222";
+
+test("read-only owner probe works with owner protocol alone; only initialization and discovery are sent", async t => {
+  const h=await transport(t,{bundleSource:'({"thread-owner-discovery":13})',owners:[OWNER_ID,undefined]});
+  const report=await h.ipc.probeCodexUiOwners([OWNER_PROBE_A,OWNER_PROBE_B],"/mock/owner-probe.sock");
+  assert.equal(report.status,"ready");
+  assert.equal(report.ownerDiscoveryVersion,13);
+  assert.deepEqual(report.rows.map(x=>x.status),["owner_found","no_owner"]);
+  assert.match(report.rows[0].ownerFingerprint,/^[0-9a-f]{24}$/);
+  assert.deepEqual(h.frames.map(x=>x.method),["initialize","thread-owner-discovery","thread-owner-discovery"]);
+  assert.deepEqual(h.frames.slice(1).map(x=>x.params.conversationId),[OWNER_PROBE_A,OWNER_PROBE_B]);
+  assert.equal(h.sockets[0].destroyed,true);
+  assert.equal(h.vscode.executedCommands.length,0);
+  assert.equal(h.logs.length,0);
+  assert.ok(!JSON.stringify(report).includes(OWNER_ID));
+});
+
+test("read-only owner probe rejects invalid or duplicate targets and ambiguous version before connection", async t => {
+  const h=await transport(t,{bundleSource:'({"thread-owner-discovery":1,"nested":{"thread-owner-discovery":2}})'});
+  for(const ids of [["bad"],[OWNER_PROBE_A,OWNER_PROBE_A],Array.from({length:7},(_,i)=>"00000000-0000-4000-8000-"+String(i).padStart(12,"0"))]){
+    assert.equal((await h.ipc.probeCodexUiOwners(ids)).status,"invalid_targets");
+  }
+  assert.equal((await h.ipc.probeCodexUiOwners([OWNER_PROBE_A])).status,"protocol_unavailable");
+  assert.equal(h.sockets.length,0);
+  assert.equal(h.frames.length,0);
+});
+
+test("unexpected owner error is unavailable, not no-owner; remaining targets stay unqueried", async t => {
+  const h=await transport(t,{owners:[],discoveryError:"SECRET_UPSTREAM_MESSAGE"});
+  const result=await h.ipc.probeCodexUiOwners([OWNER_PROBE_A,OWNER_PROBE_B]);
+  assert.equal(result.status,"transport_unavailable");
+  assert.deepEqual(result.rows,[{status:"unavailable"},{status:"not_queried"}]);
+  assert.ok(!JSON.stringify(result).includes("SECRET"));
+  assert.equal(h.frames.length,2);
+  assert.equal(h.sockets[0].destroyed,true);
+});
+
+test("read-only IPC connection rejects startTurn before any request or connection",async t=>{
+  const h=await transport(t);
+  const client=new h.ipc.CodexUiIpcClient(h.output,"/mock/probe",true);
+  await assert.rejects(client.startTurn(OWNER_PROBE_A,PROMPT,VERSIONS),/read-only/);
+  assert.equal(h.sockets.length,0);
+  assert.equal(h.frames.length,0);
+  client.dispose();
+});

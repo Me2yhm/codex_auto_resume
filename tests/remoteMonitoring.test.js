@@ -266,3 +266,63 @@ test("host and monitoring diagnostics remain usable on invalid recovery state", 
   assert.equal(h.state.updates.length,before);
   assert.ok(h.previews.every(doc=>!doc.content.includes("SECRET_STATE")));
 });
+
+
+function ownerDiagnosticHarness(t, probe, visibleIds=[TARGET]) {
+  const h=createControllerHarness({remoteName:"ssh-remote",mocks:{
+    "./codexUiIpc":{OWNER_PROBE_MAX_TARGETS:6,probeCodexUiOwners:probe}
+  }});
+  const previews=[];
+  h.vscode.extensions={getExtension:()=>({packageJSON:{version:"fixture"}})};
+  h.vscode.window.tabGroups={all:[{tabs:visibleIds.map(id=>({input:new h.vscode.TabInputCustom(id)}))}]};
+  h.vscode.workspace.openTextDocument=async doc=>{previews.push(doc);return doc};
+  h.vscode.window.showTextDocument=async()=>{};
+  t.after(h.dispose);
+  return {...h,previews};
+}
+
+test("owner diagnostic compares exact editor and explicit IDs without mounting or updating state", async t=>{
+  let h;
+  const calls=[];
+  h=ownerDiagnosticHarness(t,async ids=>{
+    calls.push(ids);
+    // Simulate the user closing the exact editor during discovery.
+    h.vscode.window.tabGroups.all[0].tabs=[];
+    return {status:"ready",ownerDiscoveryVersion:1,rows:[
+      {status:"owner_found",ownerFingerprint:"a".repeat(24)},{status:"no_owner"}]};
+  });
+  h.vscode.window.showInputBox=async()=>TARGET+","+OUTSIDE;
+  await h.controller.diagnoseIpcOwners();
+  const raw=h.previews[0].content,r=JSON.parse(raw);
+  assert.deepEqual(calls,[[TARGET,OUTSIDE]]);
+  assert.equal(r.selection,"explicit_ids");
+  assert.equal(r.window.editorSetChanged,true);
+  assert.deepEqual(r.targets.map(x=>[x.exactEditorBefore,x.exactEditorAfter,x.ownerStatus,x.ownerWindowAttribution]),[
+    [true,false,"owner_found","not_established"],[false,false,"no_owner","not_established"]]);
+  for(const secret of [TARGET,OUTSIDE,"/workspace"])assert.ok(!raw.includes(secret));
+  assert.equal(h.context.workspaceState.updates.length,0);
+  assert.equal(h.requests.length,0);
+  assert.equal(h.sends.length,0);
+  assert.equal(h.clients.length,0);
+  assert.equal(h.vscode.executedCommands.length,0);
+});
+
+test("blank input probes only bounded exact editor IDs; invalid and cancelled input never reaches IPC",async t=>{
+  const calls=[];
+  const ids=Array.from({length:8},(_,i)=>"00000000-0000-4000-8000-"+String(i).padStart(12,"0"));
+  const h=ownerDiagnosticHarness(t,async targets=>{
+    calls.push(targets);
+    return {status:"ready",rows:targets.map(()=>({status:"no_owner"}))};
+  },ids);
+  h.vscode.window.showInputBox=async()=>undefined;
+  await h.controller.diagnoseIpcOwners();
+  h.vscode.window.showInputBox=async()=>TARGET+","+TARGET;
+  await h.controller.diagnoseIpcOwners();
+  h.vscode.window.showInputBox=async()=>"";
+  await h.controller.diagnoseIpcOwners();
+  assert.deepEqual(calls,[ids.slice(0,6)]);
+  const r=JSON.parse(h.previews[0].content);
+  assert.equal(r.omittedVisibleTargets,2);
+  assert.equal(r.targets.length,6);
+  assert.ok(r.targets.every(x=>x.exactEditorBefore&&x.exactEditorAfter&&x.ownerWindowAttribution==="not_established"));
+});

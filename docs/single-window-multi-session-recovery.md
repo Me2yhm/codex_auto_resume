@@ -258,3 +258,19 @@ recovery. The installed official Codex 26.1120.50957 manifest did not
 expose a window-local sidebar enumeration command; no matching log
 samples were available from the inspected log locations. Pure-sidebar
 automatic discovery and native IPC ownership still require evidence.
+
+## Read-only IPC ownership diagnostics
+
+Use Inspect IPC Owners (Read-Only) with exact conversation UUIDs or
+leave blank for at most six current Codex editor tabs. The probe reads
+only the official owner-discovery protocol version, connects using the
+existing transport, and restricts outgoing request methods to initialize
+and thread-owner-discovery. It declines incoming ownership requests and
+never invokes the turn-start method, app-server, conversation mount,
+state mutation or input review. Invalid/duplicate IDs are rejected.
+A missing or ambiguous owner protocol, unavailable transport, and a
+definitive no-client-found response remain distinct. The report uses
+stable hashed IDs for same-host comparison and snapshots the current
+editor set before and after lookup. Neither an owner nor an unchanged
+editor set establishes an authoritative sidebar-to-window mapping.
+Repeat the same exact ID after switching/closing/moving the UI.

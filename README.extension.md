@@ -210,7 +210,8 @@ For Remote SSH workspaces, install both extensions on the **SSH remote** side.
 ### Diagnostics
 
 - `Codex Auto Resume: Diagnose Host Isolation (Read-Only)` compares actual workspace identity and storage fingerprints, editor-tab counts and saved recovery metadata without starting Codex, making quota requests or sending IPC. Equal directory sets do not imply a shared workspace queue. Compare fingerprints within the same machine/profile.
-- `Codex Auto Resume: Test Official UI IPC Bridge`
+- `Codex Auto Resume: Inspect IPC Owners (Read-Only)` probes up to six exact conversation IDs, or the current Codex editor tabs if left blank. Reports hashed conversation/owner identifiers and editor evidence before/after; never sends a prompt, opens a conversation, queries quota, or changes recovery state. Repeat after switching, closing or moving a conversation. A host-wide owner is **not** proof of current-window/sidebar ownership. Use this before the sending smoke test below.
+- `Codex Auto Resume: Test Official UI IPC Bridge` (sends one test prompt after confirmation)
 - `Codex Auto Resume: Diagnose Official Codex Integration`
 - `Codex Auto Resume: Test Official Submit Bridge (Legacy)`
 

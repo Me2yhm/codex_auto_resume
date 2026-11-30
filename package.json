@@ -33,6 +33,7 @@
     "onCommand:codexAutoResume.status",
     "onCommand:codexAutoResume.diagnoseMonitoring",
     "onCommand:codexAutoResume.diagnoseHostIsolation",
+    "onCommand:codexAutoResume.diagnoseIpcOwners",
     "onCommand:codexAutoResume.diagnoseExactThread",
     "onCommand:codexAutoResume.enrollRecoveryConversation",
     "onCommand:codexAutoResume.resumeNow",
@@ -62,6 +63,10 @@
       {
         "command": "codexAutoResume.status",
         "title": "Codex Auto Resume: Show Status"
+      },
+      {
+        "command": "codexAutoResume.diagnoseIpcOwners",
+        "title": "Codex Auto Resume: Inspect IPC Owners (Read-Only)"
       },
       {
         "command": "codexAutoResume.diagnoseHostIsolation",

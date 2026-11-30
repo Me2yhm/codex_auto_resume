@@ -21,7 +21,7 @@ import { claimWorkResume, readWorkResumeDispatch } from "./workRecoveryDispatch"
 import { CodexRpcClient } from "./codexRpcClient";
 import { resolveCodexExecutable } from "./codexLocator";
 import { sendTurnThroughOfficialCodexUi, trySendTurnThroughExistingOfficialOwner } from "./officialCodexUi";
-import { CodexUiIpcRequestError, type CodexTurnStartOverrides } from "./codexUiIpc";
+import { CodexUiIpcRequestError, OWNER_PROBE_MAX_TARGETS, probeCodexUiOwners, type CodexTurnStartOverrides } from "./codexUiIpc";
 import { QUOTA_PRIMER_STATE_KEY, QuotaPrimerState } from "./quotaPrimerState";
 import { addTextToOfficialCodexThread, tryNativeChatSubmit } from "./officialCodexBridge";
 import {
@@ -282,6 +282,76 @@ export class AutoResumeController implements vscode.Disposable {
         "Compare storage fingerprints only within the same machine and VS Code profile. Equal folder sets do not imply equal workspace identities or shared recovery storage.",
         "A Codex custom-editor tab establishes exact editor evidence, not proof of sidebar ownership or IPC owner availability.",
         "Different workspace storage paths have independent recovery queues; the same-host global dispatch fence is a separate mechanism.",
+      ],
+    };
+    const doc = await vscode.workspace.openTextDocument({ language: "json", content: JSON.stringify(report, null, 2) });
+    await vscode.window.showTextDocument(doc, { preview: true });
+  }
+
+  /**
+   * Read-only IPC discovery of exact editor or explicitly supplied IDs.
+   * The returned owner is host-wide evidence, never a window ownership grant.
+   * No App Server, conversation mount, dispatch claim or input approval.
+   */
+  async diagnoseIpcOwners(): Promise<void> {
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const parse = (value: string): string[] => value.trim()
+      ? value.trim().split(/[\\s,]+/).map(id => id.toLowerCase()) : [];
+    const validate = (value: string): string | undefined => {
+      const ids = parse(value);
+      return ids.length > OWNER_PROBE_MAX_TARGETS || ids.some(id => !uuid.test(id)) ||
+        new Set(ids).size !== ids.length
+        ? "Enter up to six distinct complete conversation UUIDs, separated by commas or spaces." : undefined;
+    };
+    const official = vscode.extensions?.getExtension("openai.chatgpt");
+    let requested: string[] = [];
+    let selection: "current_editors" | "explicit_ids" | "official_missing" = "official_missing";
+    if (official) {
+      const value = await vscode.window.showInputBox({
+        title: "Codex Auto Resume: Inspect IPC Owners (Read-Only)",
+        prompt: "Leave blank to inspect current Codex editor tabs, or enter exact conversation IDs (including sidebar sessions). No prompt will be sent and no conversation opened.",
+        placeHolder: "Up to six conversation UUIDs, or leave blank",
+        ignoreFocusOut: true, validateInput: validate,
+      });
+      if (value === undefined) return;
+      const error = validate(value);
+      if (error) { void vscode.window.showWarningMessage(error); return; }
+      requested = parse(value);
+      selection = requested.length ? "explicit_ids" : "current_editors";
+    }
+    const before = this.windowConversationIds();
+    const visible = [...before].filter(id => uuid.test(id)).sort();
+    if (selection === "current_editors") {
+      requested = visible.slice(0, OWNER_PROBE_MAX_TARGETS);
+    }
+    const observedAt = Date.now();
+    const result = await probeCodexUiOwners(requested);
+    const after = this.windowConversationIds();
+    const report = {
+      note: "READ-ONLY IPC METADATA. Initialize and owner discovery only; no conversation mount, turn submission, quota query, recovery state update or input approval.",
+      host: {
+        platform: process.platform, remoteName: vscode.env?.remoteName ?? null,
+        extensionHostPid: process.pid, officialCodexAvailable: Boolean(official),
+        officialCodexVersion: official?.packageJSON?.version ?? null,
+      },
+      observedAt: new Date(observedAt).toISOString(),
+      selection,
+      omittedVisibleTargets: selection === "current_editors" ? Math.max(0, visible.length - requested.length) : 0,
+      transport: { status: result.status, ownerDiscoveryVersion: result.ownerDiscoveryVersion ?? null, scope: "host_wide" },
+      window: { codexEditorCountBefore: before.size, codexEditorCountAfter: after.size,
+        editorSetChanged: before.size !== after.size || [...before].some(id => !after.has(id)) },
+      targets: requested.map((id, index) => ({
+        conversationFingerprint: createHash("sha256").update("codex-conversation\\0" + id).digest("hex").slice(0, 24),
+        exactEditorBefore: before.has(id), exactEditorAfter: after.has(id),
+        ownerStatus: result.rows[index]?.status ?? "not_queried",
+        ownerFingerprint: result.rows[index]?.ownerFingerprint ?? null,
+        ownerWindowAttribution: "not_established",
+      })),
+      interpretation: [
+        "Owner discovery returns a host-wide handler, not a VS Code window ID. A found owner without an exact editor is not proof of sidebar membership.",
+        "Compare conversation and owner fingerprints only within the same host; an owner may change or persist across UI changes. A changed editor set is not an atomic ownership observation.",
+        "No owner means the server returned no-client-found, not that a conversation is absent from history. Unavailable and not queried are distinct from no owner.",
+        "Repeat this command after switching, closing or moving the exact conversation. No diagnostic result authorizes automatic recovery or changes its safety rules.",
       ],
     };
     const doc = await vscode.workspace.openTextDocument({ language: "json", content: JSON.stringify(report, null, 2) });
