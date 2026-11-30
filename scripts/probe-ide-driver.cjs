@@ -29,7 +29,20 @@ exports.run=async function(){
     result.checks.workspaceMatches=vscode.workspace.workspaceFolders?.[0]?.uri.fsPath.toLowerCase()===path.join(root,"workspace").toLowerCase();
     result.checks.officialFound=Boolean(official);
     result.checks.officialPathIsolated=Boolean(official?.extensionPath.toLowerCase().startsWith(path.join(root,"extensions").toLowerCase()+path.sep));
-    result.checks.cliOverrideMatches=vscode.workspace.getConfiguration("chatgpt").get("cliExecutable")===path.join(root,"bridge","fixture-cli.exe");
+    const expected=path.join(root,"bridge","fixture-cli.exe");
+    const config=vscode.workspace.getConfiguration("chatgpt");
+    const actual=config.get("cliExecutable");
+    const global=config.inspect("cliExecutable")?.globalValue;
+    const sameFile=value=>{
+      if(typeof value!=="string" || !path.isAbsolute(value))return false;
+      try{return fs.realpathSync.native(value).toLowerCase()===fs.realpathSync.native(expected).toLowerCase();}
+      catch{return false;}
+    };
+    result.checks.cliOverrideMatches=sameFile(actual);
+    result.checks.cliOverrideGlobalMatches=sameFile(global);
+    result.checks.cliOverrideStringPresent=typeof actual==="string"&&actual.length>0;
+    result.checks.officialAlreadyActive=Boolean(official?.isActive);
+    result.checks.workspaceTrusted=vscode.workspace.isTrusted;
     result.checks.productionAutoResumeAbsent=!vscode.extensions.getExtension("me2yhm.codex-auto-resume");
     for(const key of ["tokenMatches","workspaceMatches","officialFound","officialPathIsolated","cliOverrideMatches","productionAutoResumeAbsent"]){
       if(!result.checks[key]) {result.stage="isolation_"+key;throw Error("Fixture isolation precondition failed");}
