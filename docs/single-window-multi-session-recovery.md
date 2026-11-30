@@ -499,3 +499,28 @@ startup/lifecycle, exact host identity, account and permission
 semantics, user approval routing, reconnect and independent windows.
 Do not promote this probe to a general-purpose transparent proxy or
 change the user's real CLI executable setting.
+
+## Shared transport productization: connection and subscription fence
+
+The experiment established a usable wire transport but not a production
+authority to send. The first production-side primitive is
+`src/sharedAppServerBinding.ts`: an in-memory ledger for one pinned IDE
+connection, with explicit server/window/connection generations. Only an
+observed successful exact thread/resume response on that connection
+creates subscription evidence. Lists, matching cwd, read results, or an
+arbitrary local daemon never confer that evidence. The ledger rejects
+stale and out-of-order replies, invalidates on unsubscribe, disconnect,
+unknown mutations and server-initiated requests (including approvals),
+and fences snapshots on target notifications. A context digest contains
+only a fingerprint of observed settings; it is not an attestation of
+effective policy or an input approval. No raw conversation history or
+configuration is persisted by the ledger.
+
+The next layer must supply trusted per-window process/channel identity,
+route server requests to the genuine UI, and verify context/permission
+semantics before exposing a submission operation. The ledger itself
+does not start a server, discover an endpoint, submit a Turn, grant
+approval, modify official settings, or register a production connector.
+No automatic fallback to shared-server writes based on version, a
+user-supplied socket, or a matching thread ID is permitted. Legacy IPC
+behavior stays unchanged until the new connector meets its release gates.
