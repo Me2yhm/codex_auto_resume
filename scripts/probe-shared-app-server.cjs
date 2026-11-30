@@ -139,8 +139,8 @@ function childProcess(binary, args, env, cwd) {
   return row;
 }
 
-function proxy(binary, env, root, socket, label, requests) {
-  const proc = childProcess(binary, ["app-server", "proxy", "--sock", socket], env, root);
+function proxy(binary, env, root, socketPath, label, requests) {
+  const proc = childProcess(binary, ["app-server", "proxy", "--sock", socketPath], env, root);
   let nextId = 0;
   const pending = new Map();
   let socket;
