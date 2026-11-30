@@ -331,3 +331,36 @@ remains conservatively ambiguous; it cannot reuse that owner on a new
 connection. No older official package was present in the inspected
 Windows extension installation directory for side-by-side compatibility
 testing; no downgrade was attempted.
+
+## Shared App Server investigation (experimental, not a product fallback)
+
+The installed CLI 0.171.0-alpha.13.2 exposes app-server --listen,
+app-server proxy --sock, and managed daemon commands. Its generated
+schema includes thread/resume, thread/read and thread/loaded/list.
+The installed IDE manifest exposes a CLI executable override but no
+documented shared App Server endpoint setting. The main bundle's ordinary
+activation starts a private App Server; do not equate a separate daemon
+with that same live IDE server. No local app-server process was observed
+during the November 30 metadata snapshot, so absence of the legacy pipe
+alone cannot prove removal on a running or remote host.
+
+`scripts/probe-shared-app-server.cjs ABSOLUTE_CODEX_EXECUTABLE` is an
+explicit, developer-only experiment. It starts a private socket in a
+fresh temporary home with an isolated fixture provider, initializes two
+proxy clients, creates a synthetic thread and checks whether both clients
+observe and resume the same loaded identity. It never connects to an
+existing daemon or accepts a real thread ID, never sends a Turn, and
+does not change IDE settings or official extension code. The result tests
+transport/loaded-thread sharing only; even a PASS does not establish
+live IDE compatibility, correct permission/context propagation, input
+approval routing, or a safe automatic submission path.
+
+References:
+- https://developers.openai.com/codex/app-server/
+- https://github.com/openai/codex/issues/54683
+- https://github.com/openai/codex/issues/61110
+
+Do not automatically start/restart a daemon, redirect the official IDE
+executable, or resume a real work thread merely because the installed
+CLI supports a shared socket. Any such migration requires separate
+explicitly authorized integration and genuine same-server evidence.

@@ -1,0 +1,218 @@
+#!/usr/bin/env node
+"use strict";
+// Developer-only compatibility experiment. Never attach to a real daemon,
+// real conversation, user configuration or account. Does not submit turns.
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+const readline = require("node:readline");
+const assert = require("node:assert/strict");
+
+const TIMEOUT_MS = 12_000;
+const ALLOWED = new Set(["initialize", "thread/loaded/list", "thread/start", "thread/read", "thread/resume"]);
+const CONFIG = [
+  'model = "fixture-model"',
+  'model_provider = "fixture"',
+  'cli_auth_credentials_store = "file"',
+  'check_for_update_on_startup = false',
+  'sandbox_mode = "read-only"',
+  'approval_policy = "never"',
+  '[analytics]',
+  'enabled = false',
+  '[model_providers.fixture]',
+  'name = "Isolated fixture"',
+  'base_url = "http://127.0.0.1:1/v1"',
+  'wire_api = "responses"',
+  'requires_openai_auth = false',
+  '',
+].join("\n");
+
+function isolatedEnvironment(root, source = process.env) {
+  // No inherited account tokens, proxy, CODEX_ overrides, SSH credentials
+  // or real user home. Retain only OS runtime variables. The executable
+  // path is supplied explicitly; no PATH-based Codex discovery is needed.
+  const env = {};
+  const keys = /^(SYSTEMROOT|WINDIR|SYSTEMDRIVE|COMSPEC|PATHEXT|PATH|OS|PROCESSOR_ARCHITECTURE|NUMBER_OF_PROCESSORS|LANG|LC_ALL)$/i;
+  for (const [key, value] of Object.entries(source)) {
+    if (keys.test(key) && typeof value === "string") env[key] = value;
+  }
+  const dirs = {
+    CODEX_HOME: "codex", HOME: "home", USERPROFILE: "home",
+    APPDATA: "appdata", LOCALAPPDATA: "localappdata",
+    XDG_CONFIG_HOME: "config", XDG_DATA_HOME: "data",
+    XDG_CACHE_HOME: "cache", XDG_STATE_HOME: "state",
+    TMP: "tmp", TEMP: "tmp", TMPDIR: "tmp",
+  };
+  for (const [key, name] of Object.entries(dirs)) {
+    const dir = path.join(root, name);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    env[key] = dir;
+  }
+  return env;
+}
+
+function classify(message) {
+  const text = String(message);
+  if (/active writer|another writer/i.test(text)) return "writer_conflict";
+  if (/10050|dead network|network.*down/i.test(text)) return "socket_network_unavailable";
+  if (/not supported|unsupported|not implemented/i.test(text)) return "unsupported";
+  if (/permission denied|access is denied|EPERM|EACCES/i.test(text)) return "permission_denied";
+  if (/not found|does not exist|ENOENT|no such file/i.test(text)) return "not_found";
+  if (/timeout|timed out/i.test(text)) return "timeout";
+  if (/auth|sign.in|login|credentials/i.test(text)) return "authentication_required";
+  if (/config|unknown field/i.test(text)) return "configuration_error";
+  return "other";
+}
+
+function childProcess(binary, args, env, cwd) {
+  const child = spawn(binary, args, { env, cwd, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+  // Keep only a bounded private diagnostic tail. Never print arbitrary
+  // stderr, response payloads, full IDs, or home paths to the report.
+  const row = { child, stderr: "", exited: false, exitCode: null };
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", chunk => { row.stderr = (row.stderr + chunk).slice(-8192); });
+  row.done = new Promise(resolve => {
+    child.once("error", error => { row.stderr = String(error); row.exited = true; resolve(); });
+    child.once("close", code => { row.exitCode = code; row.exited = true; resolve(); });
+  });
+  child.stdin.on("error", () => {});
+  return row;
+}
+
+function proxy(binary, env, root, socket, label, requests) {
+  const proc = childProcess(binary, ["app-server", "proxy", "--sock", socket], env, root);
+  let nextId = 0;
+  const pending = new Map();
+  const rl = readline.createInterface({ input: proc.child.stdout });
+  const rejectAll = error => {
+    for (const item of pending.values()) { clearTimeout(item.timer); item.reject(error); }
+    pending.clear();
+  };
+  proc.done.then(() => rejectAll(new Error("Proxy closed: " + proc.stderr)));
+  rl.on("line", line => {
+    if (line.length > 4 * 1024 * 1024) { rejectAll(new Error("Oversized response")); proc.child.kill(); return; }
+    let message;
+    try { message = JSON.parse(line); } catch { rejectAll(new Error("Invalid response JSON")); return; }
+    if (message.method && message.id !== undefined) {
+      // No tool approval, attestation, authentication or interactive
+      // server request is ever handled by this experiment.
+      rejectAll(new Error("Unexpected server request"));
+      proc.child.kill();
+      return;
+    }
+    const item = pending.get(message.id);
+    if (!item) return; // Ignore notification payloads.
+    pending.delete(message.id);
+    clearTimeout(item.timer);
+    if (message.error) {
+      const e = new Error(message.error.message || "RPC error");
+      e.rpcCode = message.error.code;
+      item.reject(e);
+    } else if (Object.hasOwn(message, "result")) item.resolve(message.result);
+    else item.reject(new Error("Missing RPC result"));
+  });
+  function request(method, params = {}) {
+    assert(ALLOWED.has(method), "Method not permitted by isolated probe");
+    assert(!proc.exited, "Proxy exited");
+    const id = ++nextId;
+    requests.push([label, method]);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { pending.delete(id); reject(new Error(method + " timed out")); }, TIMEOUT_MS);
+      pending.set(id, { resolve, reject, timer });
+      proc.child.stdin.write(JSON.stringify({ id, method, params }) + "\n");
+    });
+  }
+  async function initialize() {
+    await request("initialize", { clientInfo: { name: "codex-auto-resume-probe", title: "Isolated shared App Server probe", version: "0.0.1" } });
+    proc.child.stdin.write(JSON.stringify({ method: "initialized", params: {} }) + "\n");
+  }
+  return { proc, request, initialize };
+}
+
+async function stop(row) {
+  if (!row || row.exited) return;
+  // Only stop children created by this invocation, never look up or
+  // terminate an installed service, daemon, or real VS Code process.
+  row.child.stdin.end();
+  row.child.kill();
+  let timer;
+  await Promise.race([row.done, new Promise(resolve => { timer = setTimeout(resolve, 3000); })]);
+  clearTimeout(timer);
+  if (!row.exited) throw new Error("Isolated child did not exit");
+}
+
+async function run(binary) {
+  assert(typeof binary === "string" && path.isAbsolute(binary), "Pass the exact absolute path to the installed Codex executable");
+  assert(fs.statSync(binary).isFile(), "Expected a regular executable file");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "car-"));
+  const env = isolatedEnvironment(root);
+  const socket = path.join(root, "probe.sock");
+  fs.writeFileSync(path.join(env.CODEX_HOME, "config.toml"), CONFIG, { mode: 0o600, flag: "wx" });
+  const report = { result: "FAIL", transport: "private_unix_socket", stage: "startup", requests: [], realConversationTargets: 0, turnRequests: 0 };
+  let server, a, b;
+  try {
+    server = childProcess(binary, ["app-server", "--listen", "unix://" + socket], env, root);
+    server.child.stdout.resume();
+    // Never connect to the default control socket. Wait only for the
+    // new endpoint in our fresh directory.
+    const deadline = Date.now() + TIMEOUT_MS;
+    while (!fs.existsSync(socket) && !server.exited && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    if (!fs.existsSync(socket) || server.exited) throw new Error(server.stderr || "Private socket startup timed out");
+    report.stage = "client_a_initialize";
+    a = proxy(binary, env, root, socket, "A", report.requests);
+    await a.initialize();
+    report.stage = "client_b_initialize";
+    b = proxy(binary, env, root, socket, "B", report.requests);
+    await b.initialize();
+    report.stage = "empty_shared_server";
+    const [beforeA, beforeB] = await Promise.all([a.request("thread/loaded/list"), b.request("thread/loaded/list")]);
+    assert.deepEqual(beforeA.data, []);
+    assert.deepEqual(beforeB.data, []);
+    report.stage = "create_synthetic_thread";
+    const started = await a.request("thread/start", { cwd: root, model: "fixture-model", modelProvider: "fixture", ephemeral: false });
+    const id = started.thread?.id;
+    assert(typeof id === "string" && id.length > 0, "Missing synthetic thread identity");
+    report.stage = "observe_same_loaded_thread";
+    const list = await b.request("thread/loaded/list");
+    assert(list.data.includes(id), "Second client does not see the same loaded thread");
+    report.stage = "resume_same_synthetic_thread";
+    // The only resume target is the newly created fixture in our empty
+    // isolated server. No Turn is started, and no user ID is accepted.
+    const resumed = await b.request("thread/resume", { threadId: id, excludeTurns: true });
+    assert.equal(resumed.thread?.id, id);
+    const after = await a.request("thread/loaded/list");
+    assert(after.data.includes(id), "First client lost the shared loaded identity");
+    report.stage = "complete";
+    report.result = "PASS";
+  } catch (error) {
+    report.category = classify(error.message);
+    if (Number.isInteger(error.rpcCode)) report.rpcCode = error.rpcCode;
+  } finally {
+    for (const child of [b?.proc, a?.proc, server]) {
+      try { await stop(child); } catch { report.result = "FAIL"; report.cleanup = "child_exit_unconfirmed"; }
+    }
+    report.serverExitCode = server?.exitCode ?? null;
+    if (!report.cleanup) {
+      try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); report.cleanup = "complete"; }
+      catch { report.cleanup = "temporary_files_retained"; }
+    }
+  }
+  return report;
+}
+
+module.exports = { isolatedEnvironment, classify };
+if (require.main === module) {
+  if (process.argv.length !== 3) {
+    console.error("Usage: node scripts/probe-shared-app-server.cjs ABSOLUTE_CODEX_EXECUTABLE");
+    process.exitCode = 2;
+  } else run(process.argv[2]).then(report => {
+    console.log(JSON.stringify(report));
+    process.exitCode = report.result === "PASS" && report.cleanup === "complete" ? 0 : 1;
+  }).catch(error => {
+    console.error(JSON.stringify({ result: "FAIL", stage: "fixture_setup", category: classify(error.message) }));
+    process.exitCode = 1;
+  });
+}
