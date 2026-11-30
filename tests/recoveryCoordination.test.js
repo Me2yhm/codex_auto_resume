@@ -81,7 +81,10 @@ test("heartbeat renews during long network or completion waits and clear prevent
   const initial = (await readRecoveryPriority(shared.root)).records[0];
   now += 15_000;
   t.mock.timers.tick(15_000);
-  await eventually(async () => (await readRecoveryPriority(shared.root)).records[0]?.updatedAtMs === now);
+  // The mocked timer synchronously schedules a serialized publication.
+  // Wait for that publication, rather than continuously opening the
+  // destination file while Windows is trying to replace it.
+  await coordinator.queue;
   const renewed = (await readRecoveryPriority(shared.root)).records[0];
   assert.equal(renewed.expiresAtMs - initial.expiresAtMs, 15_000);
   t.mock.timers.tick(15_000);
@@ -142,4 +145,49 @@ test("a failed publication does not poison later recovery or cleanup updates", a
   assert.equal((await readRecoveryPriority(shared.root)).records[0].phase, "verifying");
   await coordinator.clear();
   assert.equal((await readRecoveryPriority(shared.root)).status, "clear");
+});
+
+test("transient lease replacement contention retries atomically and renews the heartbeat", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let now = 1_900_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const shared = await storage(t);
+  const coordinator = shared.create("workspace");
+  await coordinator.set({ phase: "armed", threadId: "work" });
+  const initial = (await readRecoveryPriority(shared.root)).records[0];
+  const rename = fs.rename;
+  let calls = 0;
+  const mock = t.mock.method(fs, "rename", async (...args) => {
+    if (++calls <= 2) {
+      const old = (await readRecoveryPriority(shared.root)).records[0];
+      assert.deepEqual(old, initial, "published lease must remain available during retry");
+      throw Object.assign(new Error("sharing violation"), { code: "EPERM" });
+    }
+    return rename(...args);
+  });
+  now += 15_000;
+  t.mock.timers.tick(15_000);
+  await coordinator.queue;
+  mock.mock.restore();
+  assert.equal(calls, 3);
+  assert.equal((await readRecoveryPriority(shared.root)).records[0].updatedAtMs, now);
+  await coordinator.clear();
+});
+
+test("persistent lease replacement denial preserves the old lease and does not poison later writes", async t => {
+  const shared = await storage(t);
+  const coordinator = shared.create("workspace");
+  await coordinator.set({ phase: "armed", threadId: "work" });
+  const initial = (await readRecoveryPriority(shared.root)).records[0];
+  let calls = 0;
+  const mock = t.mock.method(fs, "rename", async () => {
+    calls++;
+    throw Object.assign(new Error("access denied"), { code: "EACCES" });
+  });
+  await assert.rejects(coordinator.set({ phase: "verifying", threadId: "work" }), { code: "EACCES" });
+  mock.mock.restore();
+  assert.equal(calls, 8);
+  assert.deepEqual((await readRecoveryPriority(shared.root)).records[0], initial);
+  await coordinator.set({ phase: "verifying", threadId: "work" });
+  assert.equal((await readRecoveryPriority(shared.root)).records[0].phase, "verifying");
 });

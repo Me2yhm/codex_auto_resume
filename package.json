@@ -31,6 +31,11 @@
     "onCommand:codexAutoResume.enable",
     "onCommand:codexAutoResume.disable",
     "onCommand:codexAutoResume.status",
+    "onCommand:codexAutoResume.diagnoseMonitoring",
+    "onCommand:codexAutoResume.diagnoseHostIsolation",
+    "onCommand:codexAutoResume.diagnoseIpcOwners",
+    "onCommand:codexAutoResume.diagnoseExactThread",
+    "onCommand:codexAutoResume.enrollRecoveryConversation",
     "onCommand:codexAutoResume.resumeNow",
     "onCommand:codexAutoResume.testOfficialSubmitBridge",
     "onCommand:codexAutoResume.testOfficialUiIpcBridge",
@@ -58,6 +63,26 @@
       {
         "command": "codexAutoResume.status",
         "title": "Codex Auto Resume: Show Status"
+      },
+      {
+        "command": "codexAutoResume.diagnoseIpcOwners",
+        "title": "Codex Auto Resume: Inspect IPC Owners (Read-Only)"
+      },
+      {
+        "command": "codexAutoResume.diagnoseHostIsolation",
+        "title": "Codex Auto Resume: Diagnose Host Isolation (Read-Only)"
+      },
+      {
+        "command": "codexAutoResume.diagnoseMonitoring",
+        "title": "Codex Auto Resume: Diagnose Monitoring (Read-Only)"
+      },
+      {
+        "command": "codexAutoResume.diagnoseExactThread",
+        "title": "Codex Auto Resume: Inspect Exact Thread (Read-Only)"
+      },
+      {
+        "command": "codexAutoResume.enrollRecoveryConversation",
+        "title": "Codex Auto Resume: Enroll Recovery Conversation"
       },
       {
         "command": "codexAutoResume.resumeNow",

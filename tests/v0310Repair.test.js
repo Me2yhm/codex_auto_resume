@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { createControllerHarness } = require("./helpers/controllerHarness.js");
+const { createControllerHarness, readRecoverySlot } = require("./helpers/controllerHarness.js");
 
 const NOW = 1_900_000_000_000;
 const WORK = "guarded-work";
@@ -26,7 +26,7 @@ function mock(t) {
   h.controller.waitForNewTurn = async () => undefined;
   h.controller.observeTrackedResumeAttempt = async () => {};
   t.after(h.dispose);
-  return { ...h, turns, state: () => h.context.workspaceState.get("codexAutoResume.armed") };
+  return { ...h, turns, state: () => readRecoverySlot(h.context.workspaceState, "codexAutoResume.armed") };
 }
 test("Disable during owner discovery cancels the known-unsent work continuation", async (t) => {
   const h = mock(t);

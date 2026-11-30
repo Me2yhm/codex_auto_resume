@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { createControllerHarness } = require("./helpers/controllerHarness.js");
+const { createControllerHarness, readRecoverySlot } = require("./helpers/controllerHarness.js");
 
 const ARMED_KEY = "codexAutoResume.armed";
 const PENDING_KEY = "codexAutoResume.pendingQuotaCandidate";
@@ -86,8 +86,8 @@ function setup(t, options = {}) {
     advance(ms) { clock.now += ms; },
     setQuota(value) { currentQuota = value; },
     setTurns(value) { turns = value; },
-    state: () => harness.context.workspaceState.get(ARMED_KEY),
-    pending: () => harness.context.workspaceState.get(PENDING_KEY),
+    state: () => readRecoverySlot(harness.context.workspaceState, ARMED_KEY),
+    pending: () => readRecoverySlot(harness.context.workspaceState, PENDING_KEY),
   });
 }
 
@@ -457,3 +457,71 @@ for (const [unit, startedAt] of [["seconds", NOW / 1000], ["milliseconds", NOW]]
     assert.equal(h.sends.length, 0);
   });
 }
+
+test("a contradictory non-quota error on the exact saved interruption cannot authorize recovery", async t => {
+  const h = setup(t, { turns: [turn(ORIGINAL_TURN_ID, "failed",
+    { codexErrorInfo: "internalServerError", message: "not quota", additionalDetails: null })] });
+  await h.tick();
+  h.advance(10_000);
+  await h.tick();
+  assert.equal(h.sends.length, 0);
+  assert.equal(h.state().interruptedTurnId, ORIGINAL_TURN_ID);
+  assert.equal(h.state().dispatchPending, undefined);
+});
+
+test("a quota error changed during final IPC preflight cancels the definitely-unsent claim", async t => {
+  const h = setup(t, { turns: [turn(ORIGINAL_TURN_ID, "failed",
+    { codexErrorInfo: "usageLimitExceeded", message: "quota", additionalDetails: null })] });
+  let starts = 0;
+  h.controller.sendThroughOfficialUi = async (_id, _prompt, _prefix, guard) => {
+    h.setTurns([turn(ORIGINAL_TURN_ID, "failed", { codexErrorInfo: "internalServerError", message: "not quota" })]);
+    await guard();
+    starts++;
+    return true;
+  };
+  await h.tick();
+  h.advance(10_000);
+  await h.tick();
+  assert.equal(starts, 0);
+  assert.equal(h.state().dispatchPending, undefined);
+  assert.equal(h.state().interruptedTurnId, ORIGINAL_TURN_ID);
+});
+
+test("a newer quota interruption on the same tracked conversation survives completion even with input recovery disabled", async t => {
+  const h = setup(t, { armed: { resumeTurnId: "completed-resume", resumeStartedAtMs: NOW - 1000 },
+    turns: [turn("new-quota-turn", "failed", { codexErrorInfo: "usageLimitExceeded" }),
+      turn("completed-resume", "completed")] });
+  await h.tick();
+  assert.equal(h.state().threadId, THREAD_ID);
+  assert.equal(h.state().interruptedTurnId, "new-quota-turn");
+  assert.equal(h.state().resumeTurnId, undefined);
+  assert.equal(h.sends.length, 0);
+});
+
+const { OfficialUiPreSendUnavailable } = require("../dist/officialUiTransportError");
+
+test("official protocol unavailable retains exact recovery, clears known-unsent intent, and requires fresh quota after retry delay",async t=>{
+  let compatible=false;
+  const h=setup(t,{send:async()=>{if(!compatible)throw new OfficialUiPreSendUnavailable("protocol");return true;}});
+  await h.tick();
+  h.advance(10_000);
+  await h.tick();
+  assert.equal(h.sends.length,1);
+  assert.equal(h.state().dispatchPending,undefined);
+  assert.equal(h.state().interruptedTurnId,ORIGINAL_TURN_ID);
+  assert.equal(h.state().replayAttempts,undefined);
+  assert.match(h.vscode.statusBars[0].text,/UI Unavailable/);
+  await h.controller.showStatus();
+  assert.ok(h.vscode.messages.at(-1).message.includes("official UI transport unavailable"));
+  compatible=true;
+  h.advance(119_999);
+  await h.tick();
+  assert.equal(h.sends.length,1);
+  h.advance(1);
+  await h.tick();
+  assert.equal(h.sends.length,1);
+  h.advance(10_000);
+  await h.tick();
+  assert.equal(h.sends.length,2);
+  assert.ok(h.state().dispatchPending);
+});

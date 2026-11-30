@@ -24,7 +24,10 @@ export async function readWorkResumeDispatch(
   try {
     return await readDispatch(filename, expected);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      await assertMissingDispatchPath(filename);
+      return undefined;
+    }
     throw error;
   }
 }
@@ -82,6 +85,7 @@ export async function claimWorkResume(
           current = await readDispatch(filename, expected);
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          await assertMissingDispatchPath(filename);
           released = true;
           return;
         }
@@ -95,6 +99,30 @@ export async function claimWorkResume(
       return releasing;
     },
   };
+}
+
+/**
+ * Windows may return ENOENT for a child of a regular file (rather than
+ * ENOTDIR). A dangling link can also make readFile return ENOENT. Only
+ * recognize absence if the path is missing beneath an existing directory.
+ * If a record appeared concurrently, conservatively fail closed.
+ */
+async function assertMissingDispatchPath(filename: string): Promise<void> {
+  let candidate = filename;
+  for (;;) {
+    try {
+      const entry = await fs.lstat(candidate);
+      if (candidate === filename || !entry.isDirectory()) {
+        throw new Error("Cannot establish absent work recovery dispatch: invalid or changed storage path");
+      }
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    const parent = path.dirname(candidate);
+    if (parent === candidate) throw new Error("Cannot establish absent work recovery dispatch: missing storage root");
+    candidate = parent;
+  }
 }
 
 function dispatchPath(globalStoragePath: string, expected: { threadId: string; beforeTurnId: string }): string {

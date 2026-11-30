@@ -1,4 +1,6 @@
 import * as path from "path";
+import { createHash } from "crypto";
+import { AsyncLocalStorage } from "async_hooks";
 import * as vscode from "vscode";
 import {
   classifyRecoveryHistory, hasUnambiguousInputProgress, isQuotaFailure, recoveryDiagnostic,
@@ -10,13 +12,17 @@ import { buildInteractionTrace, readInteractionTurn } from "./recoveryInteractio
 import { materializePastedTxt, verifyPastedTxtBeforeSend } from "./recoveryAttachments";
 import { classifyQuotaAvailability } from "./quotaAvailability";
 import { RecoveryCoordinator } from "./recoveryCoordination";
+import { enqueueRecovery, recoveryQueueSummary, selectNextRecovery } from "./recoveryQueue";
+import { RECOVERY_STATE_KEY, readRecoveryState, sameRecoveryState, validateRecoveryState, type RecoveryState } from "./recoveryState";
+import { SharedRecoveryStore, RecoveryStateConflict, type SharedRecoverySnapshot } from "./sharedRecoveryStore";
 import { isPrimerThread } from "./primerIdentity";
 import { readQuotaPrimerSendJournal } from "./quotaPrimerSendJournal";
 import { claimWorkResume, readWorkResumeDispatch } from "./workRecoveryDispatch";
 import { CodexRpcClient } from "./codexRpcClient";
 import { resolveCodexExecutable } from "./codexLocator";
-import { sendTurnThroughOfficialCodexUi } from "./officialCodexUi";
-import { CodexUiIpcRequestError, type CodexTurnStartOverrides } from "./codexUiIpc";
+import { sendTurnThroughOfficialCodexUi, trySendTurnThroughExistingOfficialOwner } from "./officialCodexUi";
+import { OfficialUiPreSendUnavailable } from "./officialUiTransportError";
+import { CodexUiIpcRequestError, OWNER_PROBE_MAX_TARGETS, probeCodexUiOwners, type CodexTurnStartOverrides } from "./codexUiIpc";
 import { QUOTA_PRIMER_STATE_KEY, QuotaPrimerState } from "./quotaPrimerState";
 import { addTextToOfficialCodexThread, tryNativeChatSubmit } from "./officialCodexBridge";
 import {
@@ -30,8 +36,6 @@ import {
   ThreadTurnsListResponse,
 } from "./types";
 
-const STATE_KEY = "codexAutoResume.armed";
-const PENDING_QUOTA_CANDIDATE_KEY = "codexAutoResume.pendingQuotaCandidate";
 const RECOVERY_DECISIONS_KEY = "codexAutoResume.recoveryDecisionHistory";
 const MAX_RECOVERY_DECISIONS = 32;
 
@@ -47,6 +51,7 @@ interface RecoveryDecisionRecord {
 const RESUME_OBSERVATION_POLL_MS = 1_000;
 const AVAILABILITY_CONFIRMATION_MS = 10_000;
 const AVAILABILITY_CONFIRMATION_TIMEOUT_MS = 30_000;
+const UI_TRANSPORT_RETRY_MS = 120_000;
 
 interface RateLimitReadResult {
   ok: boolean;
@@ -58,16 +63,22 @@ class WorkContinuationPreflightCancelled extends Error {}
 
 export class AutoResumeController implements vscode.Disposable {
   private readonly recovery: RecoveryCoordinator;
+  private readonly sharedState?: SharedRecoveryStore;
+  private readonly stateOperation = new AsyncLocalStorage<{ snapshot?: SharedRecoverySnapshot }>();
   private coordinationUnavailable = false;
   private reviewingInput = false;
+  private enrollingRecovery = false;
+  private stateWriteFailed = false;
+  private stateWriteInProgress = false;
   private client?: CodexRpcClient;
   private timer?: NodeJS.Timeout;
   private running = false;
   private disposed = false;
   private lifecycleEpoch = 0;
   private tickEpoch?: number;
-  private availabilityCandidate?: { threadId: string; armedAtMs: number; observedAtMs: number };
+  private availabilityCandidate?: { threadId: string; armedAtMs: number; observedAtMs: number; evidence?: string };
   private lastObservation?: string;
+  private uiTransportBlock?: { stage: OfficialUiPreSendUnavailable["stage"]; retryAtMs: number };
   private lastUnconfirmedLegacyThread?: string;
   private lastResumeObservation?: string;
   private lastThreadSelectionDiagnostic?: string;
@@ -81,6 +92,12 @@ export class AutoResumeController implements vscode.Disposable {
     private readonly context: vscode.ExtensionContext,
     private readonly output: vscode.OutputChannel,
   ) {
+    // VS Code assigns the same workspace storage location to hosts sharing
+    // that workspace/profile. Empty windows without a storageUri retain
+    // their legacy Memento; they cannot discover workspace work.
+    if (context.storageUri) {
+      this.sharedState = new SharedRecoveryStore(path.join(context.storageUri.fsPath, "recovery-state.v2"), context.workspaceState);
+    }
     this.recovery = new RecoveryCoordinator(
       context.globalStorageUri.fsPath,
       vscode.workspace.workspaceFile?.fsPath ?? (vscode.workspace.workspaceFolders ?? []).map(folder => folder.uri.fsPath).join("|"),
@@ -114,9 +131,9 @@ export class AutoResumeController implements vscode.Disposable {
         `Codex Auto Resume enabled and verifying ${armed.resumeTurnId ? `resume turn ${armed.resumeTurnId}` : "a pending continuation"} for ${armed.threadId}.`,
       );
     } else if (armed) {
-      const reset = new Date(armed.resetAtMs).toLocaleString();
+      const reset = armed.resetAtMs > 0 ? new Date(armed.resetAtMs).toLocaleString() : "not provided by the backend";
       void vscode.window.showInformationMessage(
-        `Codex Auto Resume enabled and armed for ${armed.threadId}. Expected backend reset ${reset}; confirmed quota availability can resume earlier.`,
+        `Codex Auto Resume enabled and armed for ${armed.threadId}. Expected backend reset ${reset}; the extension will only send when account quota availability is confirmed.`,
       );
     } else {
       void vscode.window.showInformationMessage("Codex Auto Resume enabled.");
@@ -124,46 +141,66 @@ export class AutoResumeController implements vscode.Disposable {
   }
 
   async disable(): Promise<void> {
+    return this.runStateOperation(() => this.disableOperation());
+  }
+
+  private async disableOperation(): Promise<void> {
     this.lifecycleEpoch += 1;
     await vscode.workspace.getConfiguration("codexAutoResume").update("enabled", false, vscode.ConfigurationTarget.Global);
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     this.availabilityCandidate = undefined;
-    await this.saveArmed(undefined);
-    await this.context.workspaceState.update(PENDING_QUOTA_CANDIDATE_KEY, undefined);
-    await this.syncRecoveryPriority();
+    await this.saveRecoveryState({ armed: undefined, pending: undefined, backlog: [] });
     this.renderStatus();
     void vscode.window.showInformationMessage("Codex Auto Resume disabled.");
   }
 
   async showStatus(): Promise<void> {
-    const armed = this.armed();
     if (!this.enabled()) {
       void vscode.window.showInformationMessage("Codex Auto Resume is disabled.");
       return;
     }
+    let backlog: ArmedResume[];
+    let armed: ArmedResume | undefined;
+    try {
+      const state = this.recoveryState();
+      armed = state.armed;
+      backlog = state.backlog;
+    } catch {
+      void vscode.window.showWarningMessage("Saved recovery backlog is invalid. Automatic recovery is blocked; inspect the Codex Auto Resume Output and preserve the workspace state.");
+      return;
+    }
+    const summary = recoveryQueueSummary(armed, backlog);
+    const suffix = summary.total > 1
+      ? ` Queue: ${summary.total} total; ${summary.ready} awaiting/ready; ${summary.requiresReview} need review; ${summary.verifying} verifying.`
+      : "";
     if (!armed) {
       const pending = this.pendingQuotaCandidate();
       if (pending) {
+        const reason = pending.reason
+          ? `the structured quota error is ${pending.reason}, but an actionable reset time is not yet confirmed`
+          : "the quota cause or account status is not yet confirmed";
         void vscode.window.showInformationMessage(
-          `Codex Auto Resume is monitoring an interrupted turn ${pending.turnId} on thread ${pending.threadId}, but account quota state is temporarily unavailable. It will arm only after quota interruption is confirmed.`,
+          `Codex Auto Resume preserved interrupted turn ${pending.turnId} on thread ${pending.threadId}; ${reason}. No continuation will be sent until quota availability is independently verified. Workspace credit depletion may require owner action rather than a timed reset.${suffix}`,
         );
         return;
       }
-      void vscode.window.showInformationMessage("Codex Auto Resume is enabled and monitoring; no interrupted thread is armed.");
+      void vscode.window.showInformationMessage(backlog.length
+        ? `Codex Auto Resume has ${backlog.length} saved interrupted conversation(s); no active dispatch. Open the matching Codex editors in this window to allow recovery.${suffix}`
+        : "Codex Auto Resume is enabled and monitoring; no interrupted thread is armed. Run Diagnose Monitoring (Read-Only) to check Remote SSH thread discovery, owner evidence and quota state.");
       return;
     }
     if (armed.resumeTurnId || armed.dispatchPending) {
       const phase = armed.resumeTurnId ? "verifying a resumed turn" : "checking a pending dispatch";
       const savedAction = armed.recoveryPlan?.action ?? "not yet classified";
       void vscode.window.showInformationMessage(
-        `Codex Auto Resume is ${phase} on thread ${armed.threadId}; saved recovery action: ${savedAction}. Review cannot replace an in-flight attempt. No duplicate will be sent. Use Inspect Recovery Input for details.`,
+        `Codex Auto Resume is ${phase} on thread ${armed.threadId}; saved recovery action: ${savedAction}. Review cannot replace an in-flight attempt. No duplicate will be sent. Use Inspect Recovery Input for details.${suffix}`,
       );
       return;
     }
     if (this.inputRecoveryEnabled() && !armed.recoveryPlan) {
       void vscode.window.showInformationMessage(
-        `Codex Auto Resume is Armed for thread ${armed.threadId} and classifying the failed input. No recovery action has been chosen; it will not send until classification completes.`,
+        `Codex Auto Resume is Armed for thread ${armed.threadId} and classifying the failed input. No recovery action has been chosen; it will not send until classification completes.${suffix}`,
       );
       return;
     }
@@ -173,18 +210,558 @@ export class AutoResumeController implements vscode.Disposable {
         ? "TXT attachment safety/integrity check blocked replay. Inspect the recovery input and restore the original managed attachment; Review cannot bypass this block."
         : "Run Review Recovery Input if the saved input is eligible.";
       void vscode.window.showWarningMessage(
-        `Codex Auto Resume saved the recovery target ${armed.threadId}, but input handling needs review (${reason}). ${detail} No continuation will be sent while evidence is unresolved.`,
+        `Codex Auto Resume saved the recovery target ${armed.threadId}, but input handling needs review (${reason}). ${detail} No continuation will be sent while evidence is unresolved.${suffix}`,
       );
       return;
     }
-    const reset = new Date(armed.resetAtMs).toLocaleString();
-    const action = armed.recoveryPlan?.action === "replay_input" ? "replay the saved input verbatim" : "continue existing work";
+    if (this.uiTransportBlock) {
+      void vscode.window.showWarningMessage(
+        `Codex Auto Resume preserved thread ${armed.threadId}; official UI transport unavailable (${this.uiTransportBlock.stage}). No continuation was sent by the failed transport attempt. Run Inspect IPC Owners (Read-Only). A later retry requires fresh quota confirmation.${suffix}`,
+      );
+      return;
+    }
+    const reset = armed.resetAtMs > 0 ? new Date(armed.resetAtMs).toLocaleString() : "unavailable (possibly workspace credit depletion)";
+    const action = armed.recoveryPlan?.action === "replay_input"
+      ? armed.recoveryPlan.manualReplyKind === "structured_question_reply"
+        ? "continue from the last saved structured question answer"
+        : "replay the saved input verbatim"
+      : "continue existing work";
     void vscode.window.showInformationMessage(
-      `Codex Auto Resume is ${this.availabilityCandidate ? "Confirming availability" : "Armed (awaiting availability)"} for thread ${armed.threadId}. Expected backend reset ${reset}; confirmed quota availability can resume earlier. Recovery action: ${action}.`,
+      `Codex Auto Resume is ${this.availabilityCandidate ? "Confirming availability" : "Armed (awaiting availability)"} for thread ${armed.threadId}. Expected backend reset ${reset}; confirmed quota availability can resume earlier. Recovery action: ${action}.${suffix}`,
     );
   }
 
+  /**
+   * Inspect the actual VS Code host and storage boundary without starting
+   * an App Server, reading conversation history, writing state or using IPC.
+   */
+  async diagnoseHostIsolation(): Promise<void> {
+    const fingerprint = (kind: string, value: string): string =>
+      createHash("sha256").update(kind + "\\0" + value).digest("hex").slice(0, 24);
+    const uriIdentity = (uri: vscode.Uri): string =>
+      JSON.stringify([uri.scheme, uri.authority ?? "", process.platform === "win32"
+        ? path.normalize(uri.fsPath).toLowerCase() : path.normalize(uri.fsPath)]);
+    const folders = (vscode.workspace.workspaceFolders ?? []).map(folder => uriIdentity(folder.uri)).sort();
+    const file = vscode.workspace.workspaceFile;
+    const identity = file ? uriIdentity(file) : JSON.stringify(folders);
+    const tabs = this.windowConversationIds();
+    const official = vscode.extensions?.getExtension("openai.chatgpt");
+    let state: Record<string, unknown>;
+    try {
+      const snapshot = this.sharedState?.read();
+      const saved = snapshot?.state ?? readRecoveryState(this.context.workspaceState);
+      const records = [...(saved.armed ? [saved.armed] : []), ...(saved.pending ? [saved.pending] : []), ...saved.backlog];
+      state = {
+        status: this.stateWriteFailed ? "write_uncertain" : "readable",
+        persistedSharedSnapshot: snapshot?.persisted ?? false,
+        revisionFingerprint: snapshot?.persisted ? fingerprint("revision", snapshot.revision) : null,
+        armed: Boolean(saved.armed), pending: Boolean(saved.pending), backlogCount: saved.backlog.length,
+        scopedCount: records.filter(record => record.windowScoped).length,
+        visibleEditorMatches: records.filter(record => tabs.has(record.threadId.toLowerCase())).length,
+        dispatchPendingCount: [saved.armed, ...saved.backlog].filter(record => record?.dispatchPending).length,
+        trackedCount: [saved.armed, ...saved.backlog].filter(record => record?.resumeTurnId).length,
+      };
+    } catch {
+      state = { status: "invalid_or_unavailable" };
+    }
+    const report = {
+      note: "READ-ONLY HOST METADATA. No conversation contents, raw paths or full thread IDs. No App Server, IPC or quota request is started by this command.",
+      host: {
+        platform: process.platform, extensionHostPid: process.pid, remoteName: vscode.env?.remoteName ?? null,
+        extensionVersion: this.context.extension?.packageJSON?.version ?? "unknown",
+        officialCodexAvailable: Boolean(official), officialCodexVersion: official?.packageJSON?.version ?? null,
+        enabled: this.enabled(),
+      },
+      workspace: {
+        kind: file ? (file.scheme === "untitled" ? "untitled" : "workspace_file") : folders.length ? "folder" : "empty",
+        folderCount: folders.length,
+        identityFingerprint: folders.length || file ? fingerprint("workspace", identity) : null,
+        folderSetFingerprint: fingerprint("folders", JSON.stringify(folders)),
+        storageMode: this.sharedState ? "shared_workspace_file" : "memento_only",
+        workspaceStorageFingerprint: this.context.storageUri ? fingerprint("storage", uriIdentity(this.context.storageUri)) : null,
+        globalStorageFingerprint: fingerprint("global-storage", uriIdentity(this.context.globalStorageUri)),
+      },
+      window: {
+        codexEditorCount: tabs.size,
+        exactEditorEvidenceAvailable: tabs.size > 0,
+        sidebarOwnership: "not_established",
+      },
+      recoveryState: state,
+      interpretation: [
+        "Compare storage fingerprints only within the same machine and VS Code profile. Equal folder sets do not imply equal workspace identities or shared recovery storage.",
+        "A Codex custom-editor tab establishes exact editor evidence, not proof of sidebar ownership or IPC owner availability.",
+        "Different workspace storage paths have independent recovery queues; the same-host global dispatch fence is a separate mechanism.",
+      ],
+    };
+    const doc = await vscode.workspace.openTextDocument({ language: "json", content: JSON.stringify(report, null, 2) });
+    await vscode.window.showTextDocument(doc, { preview: true });
+  }
+
+  /**
+   * Read-only IPC discovery of exact editor or explicitly supplied IDs.
+   * The returned owner is host-wide evidence, never a window ownership grant.
+   * No App Server, conversation mount, dispatch claim or input approval.
+   */
+  async diagnoseIpcOwners(): Promise<void> {
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const parse = (value: string): string[] => value.trim()
+      ? value.trim().split(/[\\s,]+/).map(id => id.toLowerCase()) : [];
+    const validate = (value: string): string | undefined => {
+      const ids = parse(value);
+      return ids.length > OWNER_PROBE_MAX_TARGETS || ids.some(id => !uuid.test(id)) ||
+        new Set(ids).size !== ids.length
+        ? "Enter up to six distinct complete conversation UUIDs, separated by commas or spaces." : undefined;
+    };
+    const official = vscode.extensions?.getExtension("openai.chatgpt");
+    let requested: string[] = [];
+    let selection: "current_editors" | "explicit_ids" | "official_missing" = "official_missing";
+    if (official) {
+      const value = await vscode.window.showInputBox({
+        title: "Codex Auto Resume: Inspect IPC Owners (Read-Only)",
+        prompt: "Leave blank to inspect current Codex editor tabs, or enter exact conversation IDs (including sidebar sessions). No prompt will be sent and no conversation opened.",
+        placeHolder: "Up to six conversation UUIDs, or leave blank",
+        ignoreFocusOut: true, validateInput: validate,
+      });
+      if (value === undefined) return;
+      const error = validate(value);
+      if (error) { void vscode.window.showWarningMessage(error); return; }
+      requested = parse(value);
+      selection = requested.length ? "explicit_ids" : "current_editors";
+    }
+    const before = this.windowConversationIds();
+    const visible = [...before].filter(id => uuid.test(id)).sort();
+    if (selection === "current_editors") {
+      requested = visible.slice(0, OWNER_PROBE_MAX_TARGETS);
+    }
+    const observedAt = Date.now();
+    const result = await probeCodexUiOwners(requested);
+    const after = this.windowConversationIds();
+    const report = {
+      note: "READ-ONLY IPC METADATA. Initialize and owner discovery only; no conversation mount, turn submission, quota query, recovery state update or input approval.",
+      host: {
+        platform: process.platform, remoteName: vscode.env?.remoteName ?? null,
+        extensionHostPid: process.pid, officialCodexAvailable: Boolean(official),
+        officialCodexVersion: official?.packageJSON?.version ?? null,
+      },
+      observedAt: new Date(observedAt).toISOString(),
+      selection,
+      omittedVisibleTargets: selection === "current_editors" ? Math.max(0, visible.length - requested.length) : 0,
+      transport: { status: result.status, ownerDiscoveryVersion: result.ownerDiscoveryVersion ?? null, scope: "host_wide" },
+      window: { codexEditorCountBefore: before.size, codexEditorCountAfter: after.size,
+        editorSetChanged: before.size !== after.size || [...before].some(id => !after.has(id)) },
+      targets: requested.map((id, index) => ({
+        conversationFingerprint: createHash("sha256").update("codex-conversation\\0" + id).digest("hex").slice(0, 24),
+        exactEditorBefore: before.has(id), exactEditorAfter: after.has(id),
+        ownerStatus: result.rows[index]?.status ?? "not_queried",
+        ownerFingerprint: result.rows[index]?.ownerFingerprint ?? null,
+        ownerWindowAttribution: "not_established",
+      })),
+      interpretation: [
+        "Owner discovery returns a host-wide handler, not a VS Code window ID. A found owner without an exact editor is not proof of sidebar membership.",
+        "Compare conversation and owner fingerprints only within the same host; an owner may change or persist across UI changes. A changed editor set is not an atomic ownership observation.",
+        "No owner means the server returned no-client-found, not that a conversation is absent from history. Unavailable and not queried are distinct from no owner.",
+        "Repeat this command after switching, closing or moving the exact conversation. No diagnostic result authorizes automatic recovery or changes its safety rules.",
+      ],
+    };
+    const doc = await vscode.workspace.openTextDocument({ language: "json", content: JSON.stringify(report, null, 2) });
+    await vscode.window.showTextDocument(doc, { preview: true });
+  }
+
+  /**
+   * Passive, metadata-only diagnosis of why a quota-failed conversation was
+   * not Armed. Never changes persisted recovery state or sends a message.
+   * No raw prompt, question, cwd, credential, log text or full thread ID is
+   * included in the user-visible report.
+   */
+  async diagnoseMonitoring(): Promise<void> {
+    const tabs = this.windowConversationIds();
+    const folders = vscode.workspace.workspaceFolders?.map(folder => folder.uri.fsPath) ?? [];
+    const hashId = (id: string): string => createHash("sha256").update(id).digest("hex").slice(0, 12);
+    const report: {
+      note: string;
+      extension: Record<string, unknown>;
+      recoveryState: Record<string, unknown>;
+      quota: Record<string, unknown>;
+      scans: Record<string, unknown>[];
+      interpretation: string[];
+    } = {
+      note: "READ-ONLY METADATA. Does not include user text, full thread IDs or absolute paths. No recovered input is sent or approved.",
+      extension: {
+        extensionHostPlatform: process.platform,
+        remoteName: vscode.env?.remoteName ?? null,
+        officialCodexAvailableInThisHost: Boolean(vscode.extensions?.getExtension("openai.chatgpt")),
+        workspacesCount: folders.length,
+        windowCodexEditorTabs: tabs.size,
+        extensionVersion: this.context.extension?.packageJSON?.version ?? "unknown",
+        enabled: this.enabled(),
+      },
+      recoveryState: { armed: null, pendingQuotaCandidate: null, backlogCount: null },
+      quota: { status: "not_checked" },
+      scans: [],
+      interpretation: [],
+    };
+    try {
+      const state = this.recoveryState();
+      report.recoveryState.armed = Boolean(state.armed);
+      report.recoveryState.pendingQuotaCandidate = Boolean(state.pending);
+      report.recoveryState.backlogCount = state.backlog.length;
+    } catch {
+      report.recoveryState.backlog = "invalid_saved_state";
+    }
+    try {
+      await this.ensureClient();
+    } catch {
+      report.quota = { status: "client_unavailable" };
+      report.interpretation.push("The monitoring App Server could not be started on this extension host.");
+    }
+    if (this.client?.isRunning) {
+      try {
+        const limits = await this.client.request<RateLimitsReadResponse>(
+          "account/rateLimits/read", { excludeResetCreditDetails: true }, 15_000,
+        );
+        const classified = classifyQuotaAvailability(limits);
+        const window = limits.rateLimits;
+        report.quota = {
+          status: classified.status,
+          reason: classified.reason,
+          ordinaryUsageAllowed: limits.ordinaryUsageAllowed ?? null,
+          reachedType: [
+            "rate_limit_reached", "workspace_owner_credits_depleted",
+            "workspace_member_credits_depleted", "workspace_owner_usage_limit_reached",
+            "workspace_member_usage_limit_reached",
+          ].includes(String(window?.rateLimitReachedType))
+            ? window?.rateLimitReachedType : null,
+          hasFutureResetTime: Boolean(this.computeResetAt(window)),
+        };
+        if (classified.status === "blocked" && !this.computeResetAt(window)) {
+          report.interpretation.push("Account usage is blocked without a future reset timestamp; a detected interrupted turn should remain saved as Pending, not be silently discarded.");
+        }
+      } catch {
+        report.quota = { status: "unavailable", reason: "rate_limit_read_failed" };
+      }
+      const modes = [
+        { label: "vscode_source", restrictSource: true },
+        { label: "all_sources_diagnostic_only", restrictSource: false },
+      ];
+      for (const mode of modes) {
+        const scan: {
+          kind: string;
+          returned: number;
+          workspaceMatches: number;
+          visibleTabMatches: number;
+          candidates: Record<string, unknown>[];
+          error?: string;
+        } = {
+          kind: mode.label, returned: 0, workspaceMatches: 0,
+          visibleTabMatches: 0, candidates: [],
+        };
+        try {
+          const seen = new Set<string>();
+          let cursor: string | null = null;
+          for (let page = 0; page < 3; page++) {
+            const response: ThreadListResponse = await this.client.request<ThreadListResponse>("thread/list", {
+              limit: 100, sortKey: "updated_at", sortDirection: "desc", archived: false,
+              ...(mode.restrictSource ? { sourceKinds: ["vscode"] } : {}),
+              ...(cursor ? { cursor } : {}),
+            }, 15_000);
+            if (!Array.isArray(response.data)) {
+              scan.error = "invalid_thread_list_response";
+              break;
+            }
+            scan.returned += response.data.length;
+            for (const thread of response.data) {
+              if (!thread || typeof thread.id !== "string" ||
+                  typeof thread.cwd !== "string" || !Number.isFinite(thread.updatedAt)) continue;
+              const workspaceMatch = isThreadCwdInsideWorkspace(thread.cwd, folders);
+              const windowVisible = tabs.has(thread.id.toLowerCase());
+              if (workspaceMatch) scan.workspaceMatches++;
+              if (windowVisible) scan.visibleTabMatches++;
+              if (!workspaceMatch && !windowVisible) continue;
+              if (scan.candidates.length >= 20) continue;
+              let latestStatus = "not_read";
+              let errorCode = "not_read";
+              try {
+                const turn = await this.latestTurn(thread.id);
+                latestStatus = typeof turn?.status === "string" ? turn.status : "missing";
+                errorCode = classifyLimitError(turn) ??
+                  (typeof turn?.error?.codexErrorInfo === "string"
+                    ? "other_structured_error" : turn?.error ? "other_error" : "none");
+              } catch {
+                latestStatus = "read_failed";
+                errorCode = "read_failed";
+              }
+              scan.candidates.push({
+                threadHash: hashId(thread.id),
+                workspaceMatch,
+                currentWindowEditorTab: windowVisible,
+                ageMinutes: Math.max(0, Math.round((Date.now() - thread.updatedAt * 1000) / 60_000)),
+                latestStatus,
+                structuredQuotaError: errorCode,
+              });
+            }
+            const next = response.nextCursor;
+            if (!next || seen.has(next)) break;
+            seen.add(next);
+            cursor = next;
+          }
+        } catch {
+          scan.error = "thread_list_read_failed";
+        }
+        report.scans.push(scan);
+      }
+      const scoped = report.scans[0] as { workspaceMatches?: number; visibleTabMatches?: number };
+      const broad = report.scans[1] as { workspaceMatches?: number; visibleTabMatches?: number };
+      // A thread from the same workspace is not necessarily from this window.
+      // Diagnose when this window's exact editor ID exists only outside the
+      // source-filtered list, even if that list contains unrelated cwd matches.
+      if ((scoped.visibleTabMatches ?? 0) === 0 && (broad.visibleTabMatches ?? 0) > 0) {
+        report.interpretation.push("The current window's Codex editor thread is visible without the vscode source filter but not with it. Confirm exact window ownership before any recovery dispatch.");
+      }
+      if (report.scans.every(scan => (scan as { workspaceMatches?: number }).workspaceMatches === 0)) {
+        report.interpretation.push("No recent App Server conversation matched an open workspace. Check Local/Remote extension hosts, session cwd and the Codex executable/account.");
+      }
+      if (tabs.size === 0) {
+        report.interpretation.push("No window-owned Codex custom-editor tab was found. Sidebar-only sessions cannot be enrolled in the new multi-session backlog without stronger owner evidence.");
+      }
+      const sampled = report.scans.flatMap(scan =>
+        (scan as { candidates?: Array<Record<string, unknown>> }).candidates ?? []);
+      if (report.quota.status === "blocked" &&
+          sampled.length && !sampled.some(item =>
+            item.structuredQuotaError === "usageLimitExceeded" ||
+            item.structuredQuotaError === "rateLimitExceeded" ||
+            item.latestStatus === "failed" || item.latestStatus === "interrupted")) {
+        report.interpretation.push(
+          "The sampled workspace turns are not failed/interrupted even though the quota is blocked. The official UI may have rejected the new prompt before a Codex turn was persisted; no input can safely be auto-replayed solely from a visible error banner.",
+        );
+      }
+    }
+    const doc = await vscode.workspace.openTextDocument({
+      language: "json", content: JSON.stringify(report, null, 2),
+    });
+    await vscode.window.showTextDocument(doc, { preview: true });
+  }
+
+  /**
+   * Inspect one user-identified Codex conversation and optional exact Turn.
+   * This is a read-only probe of the App Server in THIS extension host: never
+   * infer a recovery action or queue a prompt from an incoming UI placeholder.
+   */
+  async diagnoseExactThread(): Promise<void> {
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const threadId = (await vscode.window.showInputBox({
+      title: "Codex Auto Resume: Inspect Exact Thread (Read-Only)",
+      prompt: "Paste the conversationId from the Codex Output log. Nothing will be submitted to Codex.",
+      placeHolder: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+      ignoreFocusOut: true,
+      validateInput: value => uuid.test(value.trim()) ? undefined : "Enter a complete Codex conversation UUID.",
+    }))?.trim().toLowerCase();
+    if (!threadId) return;
+    if (!uuid.test(threadId)) {
+      void vscode.window.showWarningMessage("The conversation ID is invalid. Nothing was sent.");
+      return;
+    }
+    const turnText = (await vscode.window.showInputBox({
+      title: "Codex Auto Resume: Optional Exact Turn",
+      prompt: "Paste its turnId, or leave blank to inspect only the newest Turn.",
+      placeHolder: "Optional xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+      ignoreFocusOut: true,
+      validateInput: value => !value.trim() || uuid.test(value.trim())
+        ? undefined : "Enter a complete Turn UUID or leave blank.",
+    }));
+    if (turnText === undefined) return;
+    const requestedTurnId = turnText.trim().toLowerCase();
+    if (requestedTurnId && !uuid.test(requestedTurnId)) {
+      void vscode.window.showWarningMessage("The Turn ID is invalid. Nothing was sent.");
+      return;
+    }
+
+    const hash = (value: string): string => createHash("sha256").update(value).digest("hex").slice(0, 12);
+    const status = (value: unknown): string =>
+      ["completed", "failed", "interrupted", "inProgress", "pending", "notStarted"].includes(String(value))
+        ? String(value) : value === undefined ? "missing" : "other";
+    const summarizedTurn = (turn: CodexTurn | undefined): Record<string, unknown> => ({
+      found: Boolean(turn),
+      status: turn ? status(turn.status) : "missing",
+      quotaFailureReason: turn ? (classifyLimitError(turn) ?? "not_confirmed") : "not_found",
+      hasError: Boolean(turn?.error),
+    });
+    const record: {
+      note: string;
+      host: Record<string, unknown>;
+      identity: Record<string, unknown>;
+      exactTurn: Record<string, unknown>;
+      newestTurn: Record<string, unknown>;
+      quota: Record<string, unknown>;
+      interpretation: string[];
+    } = {
+      note: "READ-ONLY LOCAL DIAGNOSTIC. IDs are hashed; no prompts, answers, paths or raw errors are included. No recovery state or messages are changed.",
+      host: { remoteName: vscode.env?.remoteName ?? null, platform: process.platform },
+      identity: {
+        conversationHash: hash(threadId),
+        requestedTurnHash: requestedTurnId ? hash(requestedTurnId) : null,
+        currentWindowCodexEditorTab: this.windowConversationIds().has(threadId),
+        sameAsArmedRecovery: this.armed()?.threadId.toLowerCase() === threadId,
+        sameAsPendingQuotaCandidate: this.pendingQuotaCandidate()?.threadId.toLowerCase() === threadId,
+      },
+      exactTurn: { found: false, status: "not_checked" },
+      newestTurn: { found: false, status: "not_checked" },
+      quota: { status: "not_checked" },
+      interpretation: [],
+    };
+    try {
+      await this.ensureClient();
+      let cursor: string | null = null;
+      const seen = new Set<string>();
+      let newest: CodexTurn | undefined;
+      let requested: CodexTurn | undefined;
+      let inspected = 0;
+      for (let page = 0; page < (requestedTurnId ? 10 : 1); page++) {
+        const result: ThreadTurnsListResponse = await this.client!.request<ThreadTurnsListResponse>(
+          "thread/turns/list", { threadId, limit: 50, sortDirection: "desc", itemsView: "summary",
+            ...(cursor ? { cursor } : {}) }, 15_000,
+        );
+        if (!Array.isArray(result?.data)) {
+          record.interpretation.push("App Server returned an unsupported thread history shape.");
+          break;
+        }
+        inspected += result.data.length;
+        if (!newest) newest = result.data[0];
+        if (requestedTurnId) requested = result.data.find(item => item.id === requestedTurnId);
+        if (requested || !requestedTurnId) break;
+        const next = result.nextCursor;
+        if (!next || seen.has(next)) break;
+        cursor = next;
+        seen.add(next);
+      }
+      record.newestTurn = summarizedTurn(newest);
+      record.exactTurn = requestedTurnId ? summarizedTurn(requested) : { ...summarizedTurn(newest), sameAsNewest: true };
+      record.identity.inspectedTurns = inspected;
+      if (requestedTurnId && !requested) {
+        record.interpretation.push("The event Turn was not found in the bounded App Server history read. It may be a transient UI placeholder, unavailable in this host, or older than the scan window. This is not proof the original prompt failed.");
+      }
+      const relevant = requestedTurnId ? requested : newest;
+      if (relevant && classifyLimitError(relevant)) {
+        record.interpretation.push("The exact Codex Turn contains a structured quota failure; it is valid interruption evidence, but this diagnostic does NOT register a recovery target.");
+      } else if (relevant?.status === "completed") {
+        record.interpretation.push("This Turn is completed with no structured quota failure. A quota banner can be shown when a later prompt was rejected before a new persisted Turn existed.");
+      } else if (relevant && ["failed", "interrupted"].includes(relevant.status)) {
+        record.interpretation.push("The Turn is failed/interrupted, but no recognized structured quota error was returned. Do not infer quota as the sole cause from account status.");
+      }
+    } catch {
+      record.exactTurn = { found: false, status: "read_failed" };
+      record.interpretation.push("Exact conversation history could not be read through this extension host's App Server; verify Local/Remote host and Codex identity.");
+    }
+    try {
+      const response = await this.client!.request<RateLimitsReadResponse>(
+        "account/rateLimits/read", { excludeResetCreditDetails: true }, 15_000,
+      );
+      const classification = classifyQuotaAvailability(response);
+      record.quota = { status: classification.status, reason: classification.reason,
+        workspaceCreditsDepleted: [
+          "workspace_owner_credits_depleted", "workspace_member_credits_depleted",
+        ].includes(String(response.rateLimits?.rateLimitReachedType)) };
+    } catch {
+      record.quota = { status: "unavailable" };
+    }
+    const doc = await vscode.workspace.openTextDocument({ language: "json", content: JSON.stringify(record, null, 2) });
+    await vscode.window.showTextDocument(doc, { preview: true });
+  }
+
+  /**
+   * Explicit fallback for sidebar conversations. An ID and a host-wide IPC
+   * owner alone are not current-window evidence. Only mount the user-chosen
+   * conversation and enroll if its exact custom editor actually appears here.
+   * Never submit or approve input from this command.
+   */
+  async enrollRecoveryConversation(): Promise<void> {
+    return this.runStateOperation(() => this.enrollRecoveryOperation());
+  }
+
+  private async enrollRecoveryOperation(): Promise<void> {
+    if (!this.canMonitor() || this.running || this.reviewingInput || this.enrollingRecovery) {
+      void vscode.window.showWarningMessage("Enable Auto Resume and wait for its current operation to finish before enrolling a conversation.");
+      return;
+    }
+    this.enrollingRecovery = true;
+    const epoch = this.lifecycleEpoch;
+    const currentEnrollment = () => this.canMonitor() && this.lifecycleEpoch === epoch;
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    try {
+      const threadId = (await vscode.window.showInputBox({
+        title: "Codex Auto Resume: Enroll Recovery Conversation",
+        prompt: "Paste the exact conversationId of your interrupted sidebar conversation. No message will be sent by enrollment.",
+        ignoreFocusOut: true,
+        validateInput: value => uuid.test(value.trim()) ? undefined : "Enter a complete Codex conversation UUID.",
+      }))?.trim().toLowerCase();
+      if (!threadId || !uuid.test(threadId) || !currentEnrollment()) return;
+      const choice = await vscode.window.showWarningMessage(
+        "Open this exact Codex conversation as an editor in the current window and check it for a recorded quota interruption? Enrollment does not approve saved input or send a continuation.",
+        { modal: true }, "Open and Enroll",
+      );
+      if (choice !== "Open and Enroll" || !currentEnrollment()) return;
+
+      if (await this.isRecordedPrimerThread(threadId) || !currentEnrollment()) {
+        void vscode.window.showWarningMessage("A dedicated Primer conversation cannot be enrolled as work.");
+        return;
+      }
+      // No sidebar fallback or generic command can establish window identity.
+      if (!this.windowConversationIds().has(threadId)) {
+        const route = vscode.Uri.file(`/${vscode.env?.remoteName ? "remote" : "local"}/${threadId}`).with({
+          scheme: "openai-codex", authority: "route",
+        });
+        await vscode.commands.executeCommand("vscode.openWith", route, "chatgpt.conversationEditor");
+      }
+      if (!currentEnrollment()) return;
+      if (!this.windowConversationIds().has(threadId)) {
+        void vscode.window.showWarningMessage("The exact Codex editor is not visible in this window. Open it manually and retry enrollment; nothing was queued.");
+        return;
+      }
+
+      await this.ensureClient();
+      if (!currentEnrollment()) return;
+      // Existing records remain authoritative, including unresolved dispatches.
+      const armed = this.armed();
+      const pending = this.pendingQuotaCandidate();
+      if (armed?.threadId.toLowerCase() === threadId || pending?.threadId.toLowerCase() === threadId ||
+          this.backlog().some(entry => entry.threadId.toLowerCase() === threadId)) {
+        if (armed?.threadId.toLowerCase() === threadId && !armed.dispatchPending && !armed.resumeTurnId) {
+          await this.saveArmed({ ...armed, windowScoped: true });
+        }
+        if (pending?.threadId.toLowerCase() === threadId) {
+          await this.savePendingQuotaCandidate({ ...pending, windowScoped: true });
+        }
+        this.availabilityCandidate = undefined;
+        void vscode.window.showInformationMessage("This exact conversation already has a saved recovery record. Existing input and dispatch evidence were preserved.");
+        return;
+      }
+      const result = await this.tryReadRateLimits();
+      if (!currentEnrollment()) return;
+      await this.collectWindowRecoveries(result.limits, threadId, epoch);
+      if (this.backlog().some(entry => entry.threadId.toLowerCase() === threadId)) {
+        this.availabilityCandidate = undefined;
+        void vscode.window.showInformationMessage("Conversation queued. Input review and independent quota confirmation still apply; no continuation was sent by enrollment.");
+      } else {
+        void vscode.window.showWarningMessage("No eligible quota-failed conversation was enrolled. Verify the exact editor, workspace, latest Turn, recency and queue capacity.");
+      }
+    } catch (error) {
+      this.output.appendLine(`[auto-resume] explicit enrollment failed: ${(error as Error).message}`);
+      void vscode.window.showWarningMessage("Enrollment could not be verified. No continuation was sent.");
+    } finally {
+      this.enrollingRecovery = false;
+      this.renderStatus();
+      this.scheduleNextTick();
+    }
+  }
+
   async resumeNow(): Promise<void> {
+    return this.runStateOperation(() => this.resumeNowOperation());
+  }
+
+  private async resumeNowOperation(): Promise<void> {
+    if (this.enrollingRecovery || this.reviewingInput || this.running) {
+      void vscode.window.showWarningMessage("Wait for the current recovery operation to finish.");
+      return;
+    }
     if (this.inputRecoveryEnabled() && this.armed()?.recoveryPlan?.action === "needs_review") {
       await this.reviewRecoveryInput();
       return;
@@ -202,12 +779,18 @@ export class AutoResumeController implements vscode.Disposable {
       else await this.tick();
       return;
     }
+    if (this.sharedState && (this.armed() || this.pendingQuotaCandidate() || this.backlog().length)) {
+      // Resume Now must not bypass a shared queue, pending interruption or fence.
+      await this.tick();
+      return;
+    }
     await this.ensureClient();
     const thread = await this.findMostRecentThread();
     if (!thread) throw new Error("No recent VS Code Codex thread found for the current workspace.");
     const prompt = this.resumePrompt();
     const before = await this.latestTurn(thread.id);
-    const success = await this.sendThroughOfficialUi(thread.id, prompt, "resume-now");
+    const success = await this.sendThroughOfficialUi(thread.id, prompt, "resume-now",
+      this.sharedState ? async () => { this.recoveryState(); } : undefined);
     if (!success) {
       void vscode.window.showWarningMessage(
         "Codex Auto Resume could not find an active UI owner for this thread. Open that exact Codex conversation and try Resume Now again.",
@@ -297,27 +880,109 @@ export class AutoResumeController implements vscode.Disposable {
   }
 
   private canMonitor(): boolean {
-    return this.enabled() && !this.disposed && (this.tickEpoch === undefined || this.tickEpoch === this.lifecycleEpoch);
+    return this.enabled() && !this.disposed && !this.stateWriteFailed &&
+      (this.tickEpoch === undefined || this.tickEpoch === this.lifecycleEpoch);
+  }
+
+  private runStateOperation<T>(work: () => Promise<T>): Promise<T> {
+    return this.sharedState ? this.stateOperation.run({}, work) : work();
+  }
+
+  private recoveryState(): RecoveryState {
+    if (this.stateWriteFailed) throw new Error("Recovery state persistence is uncertain; reload before retrying");
+    if (!this.sharedState) return readRecoveryState(this.context.workspaceState);
+    const latest = this.sharedState.read();
+    const operation = this.stateOperation.getStore();
+    if (operation) {
+      if (operation.snapshot && operation.snapshot.revision !== latest.revision) {
+        throw new RecoveryStateConflict("Recovery state changed during this operation");
+      }
+      operation.snapshot = latest;
+    }
+    return latest.state;
   }
 
   private armed(): ArmedResume | undefined {
-    return this.context.workspaceState.get<ArmedResume>(STATE_KEY);
+    return this.recoveryState().armed;
+  }
+
+  private backlog(): ArmedResume[] {
+    return this.recoveryState().backlog;
+  }
+
+  /** Commit the whole queue under the operation's revision CAS. The
+   * workspace file store is authoritative; Memento is migration-only
+   * when storageUri is available. */
+  private async saveRecoveryState(patch: Partial<RecoveryState>, expected?: RecoveryState): Promise<void> {
+    if (this.stateWriteInProgress) throw new Error("Concurrent recovery state update blocked");
+    const current = this.recoveryState();
+    if (expected && !sameRecoveryState(expected, current)) throw new Error("Recovery state changed before update");
+    const next = validateRecoveryState({ ...current, ...patch, schemaVersion: 1 });
+    this.stateWriteInProgress = true;
+    try {
+      if (this.sharedState) {
+        const operation = this.stateOperation.getStore();
+        if (!operation?.snapshot) throw new Error("Recovery write requires a revision-bound operation");
+        const committed = this.sharedState.commit(operation.snapshot.revision, next);
+        operation.snapshot = committed;
+      } else {
+        await this.context.workspaceState.update(RECOVERY_STATE_KEY, next);
+      }
+    } catch (error) {
+      if (!(error instanceof RecoveryStateConflict)) this.stateWriteFailed = true;
+      this.availabilityCandidate = undefined;
+      throw error;
+    } finally {
+      this.stateWriteInProgress = false;
+    }
+    await this.syncRecoveryPriority();
+  }
+
+  private async saveBacklog(backlog: ArmedResume[]): Promise<void> {
+    await this.saveRecoveryState({ backlog });
+  }
+
+  /**
+   * Restrict new multi-session candidates to actual Codex editor tabs observed
+   * in this VS Code window. A matching cwd alone is never ownership evidence.
+   * An unopened/closed thread remains persisted but cannot be auto-dispatched.
+   */
+  private windowConversationIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const group of vscode.window.tabGroups?.all ?? []) {
+      for (const tab of group.tabs) {
+        const input = tab.input;
+        if (!(input instanceof vscode.TabInputCustom)) continue;
+        if (input.viewType !== "chatgpt.conversationEditor" ||
+            input.uri.scheme !== "openai-codex" || input.uri.authority !== "route") continue;
+        const match = /^\/(?:local|remote)\/([0-9a-f-]{36})$/i.exec(input.uri.path);
+        if (match) ids.add(match[1].toLowerCase());
+      }
+    }
+    return ids;
+  }
+
+  /** Persisted window-scoped work never falls back to cwd-only ownership.
+   * Legacy active work also requires a matching editor while a backlog exists.
+   */
+  private hasRecoveryWindowEvidence(record: { threadId: string; windowScoped?: true }): boolean {
+    const ids = this.windowConversationIds();
+    return !(record.windowScoped || ids.size || (vscode.window.tabGroups && this.backlog().length)) ||
+      ids.has(record.threadId.toLowerCase());
   }
 
   private pendingQuotaCandidate(): PendingQuotaInterruption | undefined {
-    return this.context.workspaceState.get<PendingQuotaInterruption>(PENDING_QUOTA_CANDIDATE_KEY);
+    return this.recoveryState().pending;
   }
 
   private async savePendingQuotaCandidate(candidate: PendingQuotaInterruption | undefined): Promise<void> {
     if (candidate && !this.canMonitor()) return;
-    await this.context.workspaceState.update(PENDING_QUOTA_CANDIDATE_KEY, candidate);
-    await this.syncRecoveryPriority();
+    await this.saveRecoveryState({ pending: candidate });
   }
 
   private async saveArmed(armed: ArmedResume | undefined): Promise<void> {
     if (armed && !this.canMonitor()) return;
-    await this.context.workspaceState.update(STATE_KEY, armed);
-    await this.syncRecoveryPriority();
+    await this.saveRecoveryState({ armed });
   }
 
   private async syncRecoveryPriority(): Promise<void> {
@@ -325,7 +990,9 @@ export class AutoResumeController implements vscode.Disposable {
     const pending = this.pendingQuotaCandidate();
     const registration = !this.enabled() || this.disposed ? undefined
       : armed ? { phase: armed.resumeTurnId || armed.dispatchPending ? "verifying" as const : "armed" as const, threadId: armed.threadId }
-      : pending ? { phase: "pending" as const, threadId: pending.threadId } : undefined;
+      : pending ? { phase: "pending" as const, threadId: pending.threadId }
+      : this.backlog()[0] ? { phase: "armed" as const, threadId: this.backlog()[0].threadId }
+      : undefined;
     try {
       await this.recovery.set(registration);
       if (this.coordinationUnavailable) this.output.appendLine("[auto-resume] same-host recovery registration recovered");
@@ -370,6 +1037,17 @@ export class AutoResumeController implements vscode.Disposable {
   }
 
   private async prepareRecoveryInput(armed: ArmedResume): Promise<ArmedResume | undefined> {
+    if (!this.hasRecoveryWindowEvidence(armed)) return undefined;
+    if (!armed.windowScoped && this.windowConversationIds().has(armed.threadId.toLowerCase())) {
+      // Once a legacy record is tied to an exact editor, losing that tab
+      // cannot silently restore cwd-only fallback during an asynchronous read.
+      const current = this.armed();
+      if (!current || current.threadId !== armed.threadId || current.armedAtMs !== armed.armedAtMs ||
+          !this.canMonitor()) return undefined;
+      armed = { ...current, windowScoped: true };
+      await this.saveArmed(armed);
+      if (!this.canMonitor() || !this.hasRecoveryWindowEvidence(armed)) return undefined;
+    }
     if (!this.inputRecoveryEnabled() || armed.dispatchPending || armed.resumeTurnId) return armed;
     const history = await readRecoveryHistory(this.client!, armed.threadId);
     const current = this.armed();
@@ -401,7 +1079,17 @@ export class AutoResumeController implements vscode.Disposable {
           "replayed_input_followed_by_execution"].includes(plan.reason)
         ? { replayAttempts: 0 } : {}),
     };
+    if (!this.hasRecoveryWindowEvidence(current)) return undefined;
     const previous = current.recoveryPlan;
+    if (this.sharedState && previous && !changedSource &&
+        sameRecoveryState(
+          { schemaVersion: 1, armed: current, backlog: [] },
+          { schemaVersion: 1, armed: { ...next, recoveryPlan: { ...plan, observedAtMs: previous.observedAtMs } }, backlog: [] },
+        )) {
+      // observedAtMs is diagnostic only. Avoid invalidating other windows
+      // or rewriting shared files on every identical poll.
+      return current;
+    }
     if (changedSource || previous?.fingerprint !== plan.fingerprint || previous.action !== plan.action) {
       this.availabilityCandidate = undefined;
     }
@@ -416,7 +1104,25 @@ export class AutoResumeController implements vscode.Disposable {
   /** Opens a local untitled diagnostic, never logs prompt text or executes a turn. */
   async inspectRecoveryInput(): Promise<void> {
     await this.ensureClient();
-    const armed = this.armed();
+    const active = this.armed();
+    const backlog = this.backlog();
+    const ids = this.windowConversationIds();
+    const choices = [...(active ? [active] : []), ...backlog]
+      .filter(item => ids.has(item.threadId.toLowerCase()));
+    let armed = active && this.hasRecoveryWindowEvidence(active) ? active : undefined;
+    if (choices.length > 1 || (!armed && choices.length === 1)) {
+      const picked = await vscode.window.showQuickPick(choices.map(item => ({
+        label: item.threadId,
+        description: item.threadId === active?.threadId ? "Current recovery" : "Saved in backlog",
+      })), { placeHolder: "Inspect input from which saved Codex conversation?" });
+      if (!picked) return;
+      armed = choices.find(item => item.threadId === picked.label);
+    }
+    if ((!armed && (active || backlog.length)) ||
+        (armed && !this.hasRecoveryWindowEvidence(armed))) {
+      void vscode.window.showWarningMessage("Open the exact saved Codex conversation in this window before inspecting its input.");
+      return;
+    }
     const threadId = armed?.threadId ?? (await this.findMostRecentThread())?.id;
     if (!threadId) {
       void vscode.window.showWarningMessage("No workspace work thread is available for input inspection.");
@@ -438,7 +1144,8 @@ export class AutoResumeController implements vscode.Disposable {
       autoResumeExtensionVersion: this.context.extension?.packageJSON?.version ?? "unknown",
       ...recoveryDiagnostic(plan),
       persistedRecovery: armed ? {
-        phase: armed.dispatchPending ? "dispatch_pending" : armed.resumeTurnId ? "verifying" : armed.recoveryPlan ? "armed" : "classifying",
+        phase: active?.threadId !== armed.threadId ? "queued"
+          : armed.dispatchPending ? "dispatch_pending" : armed.resumeTurnId ? "verifying" : armed.recoveryPlan ? "armed" : "classifying",
         interruptedTurnId: armed.interruptedTurnId,
         action: armed.recoveryPlan?.action ?? null,
         reason: armed.recoveryPlan?.reason ?? null,
@@ -513,9 +1220,59 @@ export class AutoResumeController implements vscode.Disposable {
     await vscode.window.showTextDocument(doc, { preview: true });
   }
 
+  /**
+   * The review target is chosen explicitly from the window's saved backlog.
+   * Never switch away from a dispatch that could already have been delivered.
+   */
+  private async selectRecoveryForReview(): Promise<boolean> {
+    if (this.sharedState && !this.stateOperation.getStore()) {
+      return this.runStateOperation(() => this.selectRecoveryForReview());
+    }
+    const snapshot = this.recoveryState();
+    const { backlog, armed: current } = snapshot;
+    if (!backlog.length) {
+      if (!current || this.hasRecoveryWindowEvidence(current)) return true;
+      void vscode.window.showWarningMessage("Open the exact saved Codex conversation in this window before reviewing it.");
+      return false;
+    }
+    if (current?.dispatchPending || current?.resumeTurnId) {
+      void vscode.window.showWarningMessage("An existing recovery dispatch is being verified; selection is blocked until its outcome is known.");
+      return false;
+    }
+    const ids = this.windowConversationIds();
+    const choices = [...(current ? [current] : []), ...backlog]
+      .filter(item => ids.has(item.threadId.toLowerCase()));
+    if (!choices.length) {
+      void vscode.window.showWarningMessage("No saved recovery conversation is open in this VS Code window.");
+      return false;
+    }
+    const selected = await vscode.window.showQuickPick(choices.map(item => ({
+      label: item.threadId,
+      description: item.recoveryPlan?.action === "needs_review" ? "Review required" : "Recovery queued",
+      threadId: item.threadId,
+    })), { placeHolder: "Select a conversation in this window to review its saved input" });
+    if (!selected || !this.canMonitor() || !this.windowConversationIds().has(selected.threadId.toLowerCase()) ||
+        !sameRecoveryState(snapshot, this.recoveryState())) return false;
+    if (current?.threadId === selected.threadId) return true;
+    const target = backlog.find(item => item.threadId === selected.threadId);
+    if (!target) return false;
+    const nextBacklog = [...backlog.filter(item => item.threadId !== target.threadId &&
+      item.threadId !== current?.threadId), ...(current ? [current] : [])];
+    await this.saveRecoveryState({ armed: { ...target, windowScoped: true }, backlog: nextBacklog }, snapshot);
+    this.availabilityCandidate = undefined;
+    return true;
+  }
+
   /** An explicit per-input choice queues an action; it never bypasses quota guards. */
   async reviewRecoveryInput(): Promise<void> {
-    if (this.reviewingInput) return;
+    return this.runStateOperation(() => this.reviewRecoveryOperation());
+  }
+
+  private async reviewRecoveryOperation(): Promise<void> {
+    if (this.reviewingInput || this.enrollingRecovery || this.running) {
+      void vscode.window.showWarningMessage("Wait for the current recovery operation to finish before reviewing input.");
+      return;
+    }
     if (!this.inputRecoveryEnabled()) {
       void vscode.window.showWarningMessage("Enable input-aware recovery before reviewing a saved input.");
       return;
@@ -523,6 +1280,7 @@ export class AutoResumeController implements vscode.Disposable {
     this.reviewingInput = true;
     try {
       await this.ensureClient();
+      if (!await this.selectRecoveryForReview()) return;
       const armed = this.armed();
       if (!armed) {
         void vscode.window.showWarningMessage("There is no Armed recovery target in this extension host. Inspect the current conversation or confirm the Local/Remote host.");
@@ -552,17 +1310,42 @@ export class AutoResumeController implements vscode.Disposable {
         historical?.complete === true && plan.inputs.length === 1 && historical.turns.length >= 1 &&
         historical.turns[0].id === plan.sourceTurnId &&
         canManuallyConfirmQuestionContinuation(historical.turns[0]);
-      if (!manualQuestionContinue &&
+      const manualLateAnswer = !plan.stale && plan.reason === "multiple_unresolved_inputs" &&
+        plan.candidate === "replay_input" && Boolean(plan.manualReplayInput) &&
+        !plan.manualReplyKind && replayText(plan) !== undefined;
+      const manualStructuredAnswer = !plan.stale && plan.reason === "multiple_unresolved_inputs" &&
+        plan.candidate === "replay_input" && plan.manualReplyKind === "structured_question_reply" &&
+        Boolean(plan.manualReplayInput) && replayText(plan) !== undefined;
+      if (!manualQuestionContinue && !manualLateAnswer && !manualStructuredAnswer &&
           (plan.stale || plan.candidate !== "replay_input" || replayText(plan) === undefined)) {
         const detail = plan.reason.startsWith("attachment_")
           ? `TXT attachment is blocked by ${plan.reason}; fix or restore the original file in the same host. Review cannot waive attachment integrity checks.`
           : "The input is incomplete, unsupported, multiple, oversized, or has an unresolved interaction that cannot safely be replayed.";
-        void vscode.window.showWarningMessage(`${detail} Nothing was sent.`);
+        if (plan.reason === "multiple_unresolved_inputs") {
+          const inspect = "Inspect question/approval evidence (read-only)";
+          const selected = await vscode.window.showWarningMessage(
+            `Recovery has ${plan.inputs.length} saved user inputs, but this history does not prove a safe final reply to resume. ${detail} No recovery was sent. You can inspect the exact recorded interaction evidence without changing recovery state.`,
+            { modal: true }, inspect,
+          );
+          if (selected === inspect) await this.inspectRecoveryInteractions();
+        } else {
+          void vscode.window.showWarningMessage(`${detail} Nothing was sent.`);
+        }
         return;
       }
       const replay = "Replay saved input after quota recovery";
+      const replayLatest = "Replay latest saved answer only after quota recovery";
+      const continueFromStructured = "Continue using last saved question answer after quota recovery";
       const proceed = "Continue existing work after quota recovery";
-      const choice = manualQuestionContinue
+      const choice = manualStructuredAnswer
+        ? await vscode.window.showWarningMessage(
+          "The quota-failed turn contains several native question replies. Prior work exists, but the final answer has no recorded Codex acknowledgement. The official UI IPC cannot resend a native question-reply envelope as such. After reviewing the saved inputs and confirming the last answer, choose Continue to send a NEW ordinary-text continuation explicitly quoting only the final question and answer; earlier work and answers will not be replayed. No new tool permissions or broader authorization are granted.",
+          { modal: true }, continueFromStructured)
+        : manualLateAnswer
+        ? await vscode.window.showWarningMessage(
+          "The original task already performed work, but the final ordinary-text reply has no confirmed execution afterwards. After inspecting this conversation, you may replay ONLY that final reply. The original task and earlier messages will not be resent. This does not grant a permission or resolve a pending approval.",
+          { modal: true }, replayLatest)
+        : manualQuestionContinue
         ? await vscode.window.showWarningMessage(
           "History contains an ambiguous question, but this turn has executed work. Only if you personally verified that no answer or approval is still pending, choose Continue. This sends the configured continuation prompt once after quota recovery and grants NO new permissions; the original prompt and its attachments will NOT be resent.",
           { modal: true }, proceed)
@@ -570,7 +1353,8 @@ export class AutoResumeController implements vscode.Disposable {
           "Full history contains one user input but cannot prove whether it started. Choose only after checking the original conversation. This queues one exact action, not additional execution permissions.",
           { modal: true }, replay, proceed,
         );
-      if (choice !== replay && choice !== proceed) return;
+      if (choice !== replay && choice !== replayLatest &&
+          choice !== continueFromStructured && choice !== proceed) return;
       const fresh = await readRecoveryHistory(this.client!, armed.threadId);
       const check = await materializePastedTxt(classifyRecoveryHistory(fresh, { nowMs: Date.now(), previous: plan,
         replaySourceTurnId: fresh.turns[0]?.id === prepared?.replayTurnId ? prepared?.replaySourceTurnId : undefined,
@@ -581,22 +1365,37 @@ export class AutoResumeController implements vscode.Disposable {
         fresh.turns[0].id === plan.sourceTurnId &&
         canManuallyConfirmQuestionContinuation(fresh.turns[0]) &&
         check.reason === "unanswered_question_or_approval";
-      const revalidatedReplay = !manualQuestionContinue &&
+      const revalidatedStructuredAnswer = manualStructuredAnswer && choice === continueFromStructured &&
+        !check.stale && check.reason === "multiple_unresolved_inputs" &&
+        check.candidate === "replay_input" && check.manualReplyKind === "structured_question_reply" &&
+        replayText(check) === replayText(plan) && replayText(check) !== undefined &&
+        check.manualReplayInput?.turnId === plan.manualReplayInput?.turnId &&
+        check.manualReplayInput?.messageId === plan.manualReplayInput?.messageId;
+      const revalidatedLateAnswer = manualLateAnswer && choice === replayLatest &&
+        !check.stale && check.reason === "multiple_unresolved_inputs" &&
+        check.candidate === "replay_input" && replayText(check) !== undefined &&
+        check.manualReplayInput?.turnId === plan.manualReplayInput?.turnId &&
+        check.manualReplayInput?.messageId === plan.manualReplayInput?.messageId;
+      const revalidatedReplay = !manualQuestionContinue && !manualLateAnswer &&
         check.candidate === "replay_input" && !check.stale && replayText(check) !== undefined;
       if (!this.canMonitor() || !current || current.armedAtMs !== armed.armedAtMs ||
           current.threadId !== armed.threadId || current.dispatchPending || current.resumeTurnId ||
-          !fresh.complete || check.fingerprint !== plan.fingerprint ||
-          !(revalidatedManualQuestion || revalidatedReplay) ||
+          !this.hasRecoveryWindowEvidence(current) || !fresh.complete || check.fingerprint !== plan.fingerprint ||
+          !(revalidatedManualQuestion || revalidatedLateAnswer ||
+            revalidatedStructuredAnswer || revalidatedReplay) ||
           current.recoveryPlan?.fingerprint !== plan.fingerprint) {
         void vscode.window.showWarningMessage("Recovery changed while the dialog was open. The stale choice was not applied; review the latest input.");
         return;
       }
-      const action = choice === replay ? "replay_input" as const : "continue" as const;
+      const action = choice === replay || choice === replayLatest ||
+        choice === continueFromStructured ? "replay_input" as const : "continue" as const;
       const approved: RecoveryPlan = {
         ...check, action,
         ...(manualQuestionContinue ? { candidate: "continue" as const } : {}),
         reason: manualQuestionContinue
-          ? "user_confirmed_ambiguous_question_continue" : "user_confirmed_action",
+          ? "user_confirmed_ambiguous_question_continue" : revalidatedLateAnswer
+          ? "user_confirmed_latest_answer_replay" : revalidatedStructuredAnswer
+          ? "user_confirmed_last_structured_answer_continue" : "user_confirmed_action",
         approval: { action, fingerprint: check.fingerprint },
       };
       await this.saveArmed({ ...current, recoveryPlan: approved, replayAttempts: 0 });
@@ -604,8 +1403,13 @@ export class AutoResumeController implements vscode.Disposable {
       this.availabilityCandidate = undefined;
       this.renderStatus();
       void vscode.window.showInformationMessage(`Saved recovery action: ${action}. Two fresh available-quota reads are still required; nothing was sent by this command.`);
+    } catch (error) {
+      if (!(error instanceof RecoveryStateConflict)) throw error;
+      this.availabilityCandidate = undefined;
+      void vscode.window.showWarningMessage("Another window changed recovery state; the stale review was not applied. Review the latest input.");
     } finally {
       this.reviewingInput = false;
+      this.scheduleNextTick();
     }
   }
 
@@ -626,7 +1430,11 @@ export class AutoResumeController implements vscode.Disposable {
   }
 
   private async tick(): Promise<void> {
-    if (!this.enabled() || this.disposed || this.running) return;
+    return this.runStateOperation(() => this.tickOperation());
+  }
+
+  private async tickOperation(): Promise<void> {
+    if (!this.enabled() || this.disposed || this.running || this.enrollingRecovery || this.reviewingInput) return;
     this.running = true;
     this.tickEpoch = this.lifecycleEpoch;
     try {
@@ -639,19 +1447,72 @@ export class AutoResumeController implements vscode.Disposable {
       const rateRead = await this.tryReadRateLimits();
       const limits = rateRead.limits;
       if (!this.canMonitor()) return;
-      const armed = this.armed();
+      const snapshot = this.recoveryState();
+      let armed = snapshot.armed;
+      // A review-blocked conversation must not starve other safe conversations.
+      // The old active record remains byte-for-byte intact in the backlog.
+      const ids = this.windowConversationIds();
+      const backlog = snapshot.backlog;
+      if (!armed || (armed.recoveryPlan?.action === "needs_review" &&
+                     !armed.dispatchPending && !armed.resumeTurnId)) {
+        const eligible = backlog.filter(item => ids.has(item.threadId.toLowerCase()));
+        const chosen = selectNextRecovery(eligible, true);
+        if (chosen) {
+          const nextBacklog = backlog.filter(item => item.threadId !== chosen.selected.threadId &&
+            item.threadId !== armed?.threadId);
+          if (armed) nextBacklog.push(armed);
+          const selected: ArmedResume = { ...chosen.selected, windowScoped: true };
+          this.availabilityCandidate = undefined;
+          await this.saveRecoveryState({ armed: selected, backlog: nextBacklog }, snapshot);
+          armed = selected;
+        }
+      }
       const pendingIdentity = this.pendingQuotaCandidate();
       const armedIsPrimer = armed && await this.isRecordedPrimerThread(armed.threadId);
       const pendingIsPrimer = pendingIdentity && await this.isRecordedPrimerThread(pendingIdentity.threadId);
       if (armedIsPrimer || pendingIsPrimer) {
         if (!this.canMonitor()) return;
         this.availabilityCandidate = undefined;
-        if (armedIsPrimer) await this.saveArmed(undefined);
-        if (pendingIsPrimer) await this.savePendingQuotaCandidate(undefined);
+        await this.saveRecoveryState({
+          ...(armedIsPrimer ? { armed: undefined } : {}),
+          ...(pendingIsPrimer ? { pending: undefined } : {}),
+        });
         this.output.appendLine("[auto-resume] cleared a stored Primer recovery target; dedicated Primer threads are excluded from work recovery");
         return;
       }
 
+      if (armed && !this.hasRecoveryWindowEvidence(armed) &&
+          !armed.dispatchPending && !armed.resumeTurnId) {
+        // A closed/moved editor must not strand the rest of the queue.
+        // Only rotate the active slot after independent quota confirmation
+        // of a locally visible candidate. Never send the foreign record.
+        const current = this.recoveryState();
+        const local = selectNextRecovery(current.backlog.filter(item =>
+          ids.has(item.threadId.toLowerCase()) &&
+          this.windowConversationIds().has(item.threadId.toLowerCase())), true);
+        if (local && this.quotaLooksAvailable(limits)) {
+          const candidate: ArmedResume = { ...local.selected, windowScoped: true };
+          if (candidate.dispatchPending || candidate.resumeTurnId ||
+              this.observeQuotaConfirmation(candidate)) {
+            const backlog = current.backlog.filter(item => item.threadId !== candidate.threadId);
+            backlog.push({ ...armed, windowScoped: true });
+            await this.saveRecoveryState({ armed: candidate, backlog }, current);
+            armed = candidate;
+            this.output.appendLine("[auto-resume] yielded a non-visible active conversation to another exact window-visible recovery");
+          } else {
+            await this.collectWindowRecoveries(limits);
+            return;
+          }
+        } else {
+          this.availabilityCandidate = undefined;
+          await this.collectWindowRecoveries(limits);
+          return;
+        }
+      }
+
+      // Exact persisted dispatches can be reconciled read-only after their
+      // editors close. An ambiguous result stays protected; no foreign
+      // continuation is submitted by either verification branch.
       if (armed?.resumeTurnId) {
         this.availabilityCandidate = undefined;
         await this.checkTrackedResumeAttempt(armed, limits);
@@ -670,7 +1531,10 @@ export class AutoResumeController implements vscode.Disposable {
             rateRead.ok,
           );
           if (resolution === "armed") return;
-          if (resolution === "pending" && pending.reason) return;
+          if (resolution === "pending" && (this.pendingQuotaCandidate()?.reason || !this.hasRecoveryWindowEvidence(pending))) {
+            if (this.canMonitor()) await this.collectWindowRecoveries(limits);
+            return;
+          }
         }
 
         const interrupted = await this.findInterruptedThread(limits, rateRead.ok);
@@ -682,6 +1546,7 @@ export class AutoResumeController implements vscode.Disposable {
               interrupted.turn,
               interrupted.reason,
               resetAtMs,
+              interrupted.windowScoped,
             );
           } else {
             await this.savePendingQuotaCandidate({
@@ -690,6 +1555,7 @@ export class AutoResumeController implements vscode.Disposable {
               turnId: interrupted.turn.id,
               observedAtMs: Date.now(),
               reason: interrupted.reason,
+              ...(interrupted.windowScoped ? { windowScoped: true } : {}),
             });
             this.output.appendLine(
               `[auto-resume] detected quota interruption for ${interrupted.thread.id}, but no future reset timestamp is available yet; saved the exact turn and will retry account quota reads`,
@@ -697,8 +1563,13 @@ export class AutoResumeController implements vscode.Disposable {
           }
         }
       }
+      if (this.canMonitor()) await this.collectWindowRecoveries(limits);
     } catch (error) {
       this.availabilityCandidate = undefined;
+      if (error instanceof RecoveryStateConflict) {
+        this.output.appendLine("[auto-resume] recovery state changed or writer busy; retrying from the current persisted revision next poll");
+        return;
+      }
       this.output.appendLine(`[auto-resume] tick failed: ${(error as Error).message}`);
       this.client?.dispose();
       this.client = undefined;
@@ -720,8 +1591,14 @@ export class AutoResumeController implements vscode.Disposable {
     limits: RateLimitSnapshot | null,
     rateLimitsAvailable: boolean,
   ): Promise<"pending" | "armed" | "cleared"> {
+    if (!this.hasRecoveryWindowEvidence(candidate)) return "pending";
+    if (!candidate.windowScoped && this.windowConversationIds().has(candidate.threadId.toLowerCase())) {
+      candidate = { ...candidate, windowScoped: true };
+      await this.savePendingQuotaCandidate(candidate);
+      if (!this.canMonitor() || !this.hasRecoveryWindowEvidence(candidate)) return "pending";
+    }
     const turn = await this.turnById(candidate.threadId, candidate.turnId);
-    if (!this.canMonitor()) return "pending";
+    if (!this.canMonitor() || !this.hasRecoveryWindowEvidence(candidate)) return "pending";
     if (!turn) {
       return "pending"; // A stale/paginated history is not evidence that this exact target vanished.
     }
@@ -768,7 +1645,7 @@ export class AutoResumeController implements vscode.Disposable {
         source: null,
         status: { type: "inactive" },
       };
-      await this.armInterruptedThread(thread, turn, reason, resetAtMs);
+      await this.armInterruptedThread(thread, turn, reason, resetAtMs, candidate.windowScoped);
       return "armed";
     }
 
@@ -784,9 +1661,9 @@ export class AutoResumeController implements vscode.Disposable {
         resetAtMs: Date.now() - this.resetGraceMs(),
         reason,
         interruptedTurnId: candidate.turnId,
+        ...(candidate.windowScoped ? { windowScoped: true } : {}),
       };
-      await this.saveArmed(record);
-      await this.savePendingQuotaCandidate(undefined);
+      await this.saveRecoveryState({ armed: record, pending: undefined });
       this.output.appendLine(
         `[auto-resume] account quota is already available for previously quota-failed thread ${candidate.threadId}; promoting the saved candidate for availability confirmation`,
       );
@@ -805,6 +1682,7 @@ export class AutoResumeController implements vscode.Disposable {
     turn: CodexTurn,
     reason: ArmedResume["reason"],
     resetAtMs: number,
+    windowScoped?: true,
   ): Promise<void> {
     if (!this.canMonitor()) return;
     const record: ArmedResume = {
@@ -814,15 +1692,22 @@ export class AutoResumeController implements vscode.Disposable {
       resetAtMs,
       reason,
       interruptedTurnId: turn.id,
+      ...(windowScoped ? { windowScoped: true } : {}),
     };
-    await this.saveArmed(record);
-    await this.savePendingQuotaCandidate(undefined);
+    const pending = this.pendingQuotaCandidate();
+    await this.saveRecoveryState({ armed: record,
+      ...(pending?.threadId.toLowerCase() === record.threadId.toLowerCase() ? { pending: undefined } : {}),
+    });
     this.output.appendLine(
       `[auto-resume] armed thread ${record.threadId} from turn ${turn.id}; reason=${record.reason}; backend reset ${new Date(resetAtMs).toISOString()}; actual quota availability will be independently confirmed before resuming`,
     );
   }
 
   private async checkAvailabilityForResume(armed: ArmedResume, limits: RateLimitSnapshot | null): Promise<void> {
+    if (!this.hasRecoveryWindowEvidence(armed)) {
+      this.availabilityCandidate = undefined;
+      return;
+    }
     if (this.inputRecoveryEnabled() && (!armed.recoveryPlan || armed.recoveryPlan.action === "needs_review")) {
       this.availabilityCandidate = undefined;
       return;
@@ -837,24 +1722,50 @@ export class AutoResumeController implements vscode.Disposable {
       return;
     }
 
-    const now = Date.now();
-    const candidate = this.availabilityCandidate;
-    if (!candidate || candidate.threadId !== armed.threadId || candidate.armedAtMs !== armed.armedAtMs ||
-        now - candidate.observedAtMs > AVAILABILITY_CONFIRMATION_TIMEOUT_MS) {
-      this.availabilityCandidate = { threadId: armed.threadId, armedAtMs: armed.armedAtMs, observedAtMs: now };
-      this.output.appendLine(`[auto-resume] ${now < armed.resetAtMs ? "early availability detected" : "availability detected"}; confirming with an independent read in 10s`);
+    if (this.uiTransportBlock && Date.now() < this.uiTransportBlock.retryAtMs) {
+      this.availabilityCandidate = undefined;
       return;
     }
-    if (now - candidate.observedAtMs < AVAILABILITY_CONFIRMATION_MS) return;
+    if (!this.observeQuotaConfirmation(armed)) return;
     this.availabilityCandidate = undefined;
-    if (!this.canMonitor() || this.armed()?.armedAtMs !== armed.armedAtMs) return;
-    this.output.appendLine(`[auto-resume] ${now < armed.resetAtMs ? "confirmed early resume" : "confirmed quota recovery"} for ${armed.threadId}`);
+    if (!this.canMonitor() || this.armed()?.threadId !== armed.threadId ||
+        this.armed()?.armedAtMs !== armed.armedAtMs) return;
+    this.output.appendLine(`[auto-resume] ${Date.now() < armed.resetAtMs ? "confirmed early resume" : "confirmed quota recovery"} for ${armed.threadId}`);
     await this.tryAutomaticResume(armed);
   }
 
+  /** Requires an independently available account read on each observation. */
+  private observeQuotaConfirmation(armed: ArmedResume): boolean {
+    const now = Date.now();
+    const candidate = this.availabilityCandidate;
+    const evidence = JSON.stringify([armed.interruptedTurnId, armed.windowScoped,
+      armed.recoveryPlan?.fingerprint, armed.recoveryPlan?.action, armed.recoveryPlan?.approval, armed.replayAttempts]);
+    if (!candidate || candidate.threadId !== armed.threadId || candidate.armedAtMs !== armed.armedAtMs ||
+        candidate.evidence !== evidence || now - candidate.observedAtMs > AVAILABILITY_CONFIRMATION_TIMEOUT_MS) {
+      this.availabilityCandidate = { threadId: armed.threadId, armedAtMs: armed.armedAtMs, observedAtMs: now, evidence };
+      this.output.appendLine(`[auto-resume] ${now < armed.resetAtMs ? "early availability detected" : "availability detected"}; confirming with an independent read in 10s`);
+      return false;
+    }
+    return now - candidate.observedAtMs >= AVAILABILITY_CONFIRMATION_MS;
+  }
+
   private async tryAutomaticResume(armed: ArmedResume): Promise<void> {
+    if (this.sharedState && !this.stateOperation.getStore()) {
+      return this.runStateOperation(() => this.tryAutomaticResume(armed));
+    }
     const current = this.armed();
-    if (!this.canMonitor() || !current || current.dispatchPending || current.resumeTurnId) return;
+    if (!this.canMonitor() || !current || current.dispatchPending || current.resumeTurnId ||
+        current.threadId !== armed.threadId || current.armedAtMs !== armed.armedAtMs) return;
+    armed = current;
+    if (!this.hasRecoveryWindowEvidence(current)) {
+      this.output.appendLine(`[auto-resume] window-scoped thread ${current.threadId} is no longer open here; preserving recovery without IPC`);
+      return;
+    }
+    if (!armed.windowScoped && this.windowConversationIds().has(armed.threadId.toLowerCase())) {
+      armed = { ...armed, windowScoped: true };
+      await this.saveArmed(armed);
+      if (!this.canMonitor() || !this.hasRecoveryWindowEvidence(armed)) return;
+    }
     if (this.inputRecoveryEnabled() && (!current.recoveryPlan || current.recoveryPlan.action === "needs_review")) return;
     const savedInput = current.recoveryPlan?.action === "replay_input" ? replayText(current.recoveryPlan) : undefined;
     if (current.recoveryPlan?.action === "replay_input" && savedInput === undefined) return;
@@ -875,15 +1786,17 @@ export class AutoResumeController implements vscode.Disposable {
       if (tracking?.resumeTurnId) await this.checkTrackedResumeAttempt(tracking, null);
       return;
     }
-    if (armed.reason === "rateLimitReached" && !classifyLimitError(before)) {
+    if (!hasQuotaInterruptionEvidence(armed, before)) {
       if (this.lastUnconfirmedLegacyThread !== armed.threadId) {
-        this.output.appendLine(`[auto-resume] retaining legacy armed thread ${armed.threadId}; its structured quota cause must be confirmed before automatic continuation`);
+        this.output.appendLine(`[auto-resume] retaining armed thread ${armed.threadId}; its current interruption no longer proves a quota failure`);
         this.lastUnconfirmedLegacyThread = armed.threadId;
       }
       return;
     }
     this.lastUnconfirmedLegacyThread = undefined;
-    if (!this.canMonitor() || this.armed()?.armedAtMs !== armed.armedAtMs) return;
+    if (!this.canMonitor() || this.armed()?.armedAtMs !== armed.armedAtMs ||
+        this.armed()?.threadId !== armed.threadId || !this.hasRecoveryWindowEvidence(armed)) return;
+    if (this.uiTransportBlock && Date.now() < this.uiTransportBlock.retryAtMs) return;
     const claim = await claimWorkResume(this.context.globalStorageUri.fsPath, {
       threadId: armed.threadId, beforeTurnId: before.id, sentAtMs: Date.now(),
     });
@@ -897,15 +1810,16 @@ export class AutoResumeController implements vscode.Disposable {
     // windows adopt this exact attempt, even after its owner crashes.
     try {
       await this.saveArmed(pending);
+      // Revision conflict before the first transport call is known-unsent.
+      if (!this.canMonitor() || this.armed()?.dispatchPending?.hostClaimToken !== claim.record.token) {
+        if (claim.status === "claimed") await claim.releaseUnsent();
+        return;
+      }
+      this.renderStatus();
     } catch (error) {
       if (claim.status === "claimed") await claim.releaseUnsent();
       throw error;
     }
-    if (!this.canMonitor() || !this.armed()?.dispatchPending) {
-      if (claim.status === "claimed") await claim.releaseUnsent();
-      return;
-    }
-    this.renderStatus();
     if (claim.status === "existing") {
       this.output.appendLine(`[auto-resume] adopting the same-host pending continuation for ${armed.threadId}; no duplicate will be sent`);
       return;
@@ -918,11 +1832,15 @@ export class AutoResumeController implements vscode.Disposable {
     let sent: boolean;
     try {
       sent = await this.sendThroughOfficialUi(armed.threadId, prompt, "auto-resume", async () => {
+        try {
         // Owner discovery and editor mounting are asynchronous. The user may
         // disable Auto Resume or manually continue the exact conversation while
         // we are finding the official writer. Recheck immediately before IPC
         // startTurn instead of relying on the earlier dispatch snapshot.
         const currentAttempt = this.armed();
+        if (!this.hasRecoveryWindowEvidence(armed)) {
+          throw new WorkContinuationPreflightCancelled("window-scoped conversation moved or closed before delivery");
+        }
         if (!this.canMonitor() || !currentAttempt?.dispatchPending ||
             currentAttempt.threadId !== armed.threadId ||
             currentAttempt.dispatchPending.hostClaimToken !== claim.record.token ||
@@ -952,13 +1870,34 @@ export class AutoResumeController implements vscode.Disposable {
         } catch {
           throw new WorkContinuationPreflightCancelled("input evidence changed or became unavailable before delivery");
         }
+        if (!this.hasRecoveryWindowEvidence(armed)) {
+          throw new WorkContinuationPreflightCancelled("window-scoped conversation moved or closed during final input verification");
+        }
         if (!this.canMonitor() || this.armed()?.dispatchPending?.hostClaimToken !== claim.record.token ||
             !latest || latest.id !== before.id ||
-            (latest.status !== "failed" && latest.status !== "interrupted")) {
+            !hasQuotaInterruptionEvidence(armed, latest) ||
+            (classifyLimitError(before) !== undefined && classifyLimitError(latest) === undefined)) {
           throw new WorkContinuationPreflightCancelled("work conversation changed during owner discovery");
         }
-      }, uiOverrides);
+        } catch (error) {
+          if (error instanceof WorkContinuationPreflightCancelled) throw error;
+          throw new WorkContinuationPreflightCancelled("recovery state could not be verified before delivery");
+        }
+      }, uiOverrides, armed.windowScoped === true);
     } catch (error) {
+      if (error instanceof OfficialUiPreSendUnavailable) {
+        // Only the transport helper can establish this boundary. Preserve
+        // the exact interruption and input approval; release only this
+        // definitely-unsent claim, never an existing or ambiguous dispatch.
+        await claim.releaseUnsent();
+        this.availabilityCandidate = undefined;
+        this.uiTransportBlock = { stage: error.stage, retryAtMs: Date.now() + UI_TRANSPORT_RETRY_MS };
+        if (this.canMonitor() && this.armed()?.dispatchPending?.hostClaimToken === claim.record.token) {
+          await this.saveArmed({ ...pending, replayAttempts: armed.replayAttempts, dispatchPending: undefined });
+        }
+        this.output.appendLine(`[auto-resume] ${error.message} Recovery retained; retry after fresh quota confirmation.`);
+        return;
+      }
       // Unsupported/invalid attachment metadata is rejected before the IPC
       // start-turn request; release only this definitely-unsent claim and keep
       // the saved input for manual handling instead of retrying every poll.
@@ -992,12 +1931,29 @@ export class AutoResumeController implements vscode.Disposable {
       this.output.appendLine(`[auto-resume] cancelled unsent continuation for ${armed.threadId}: ${error.message}; no duplicate will be submitted without fresh confirmation`);
       return;
     }
+    this.uiTransportBlock = undefined;
     if (!sent) {
       await claim.releaseUnsent();
-      if (this.canMonitor() && this.armed()?.dispatchPending?.sentAtMs === pending.dispatchPending!.sentAtMs) {
-        await this.saveArmed({ ...pending, replayAttempts: armed.replayAttempts, dispatchPending: undefined });
+      if (this.canMonitor() && this.armed()?.dispatchPending?.hostClaimToken === claim.record.token &&
+          this.armed()?.threadId === armed.threadId) {
+        const deferred: ArmedResume = { ...pending, replayAttempts: armed.replayAttempts, dispatchPending: undefined };
+        const ids = this.windowConversationIds();
+        const backlog = this.backlog();
+        const anotherReady = backlog.some(item => ids.has(item.threadId.toLowerCase()) &&
+          item.threadId !== armed.threadId && item.recoveryPlan?.action !== "needs_review" &&
+          !item.dispatchPending && !item.resumeTurnId);
+        if (anotherReady) {
+          // Definitive no-owner is known-unsent. Yield so another independent
+          // conversation can proceed, but do not drop the original recovery.
+          await this.saveRecoveryState({ armed: undefined,
+            backlog: [...backlog.filter(item => item.threadId !== armed.threadId), deferred],
+          });
+          this.output.appendLine(`[auto-resume] no UI owner for ${armed.threadId}; deferred it behind another window-visible recovery`);
+        } else {
+          await this.saveArmed(deferred);
+          this.output.appendLine(`[auto-resume] no active UI owner for ${armed.threadId}; keeping thread armed for a confirmed retry`);
+        }
       }
-      this.output.appendLine(`[auto-resume] no active UI owner for ${armed.threadId}; keeping thread armed for a confirmed retry`);
       return;
     }
     const resumedTurn = await this.waitForNewTurn(armed.threadId, before.id, "auto-resume", pending.dispatchPending!.sentAtMs);
@@ -1090,7 +2046,7 @@ export class AutoResumeController implements vscode.Disposable {
       return "pending";
     }
 
-    if (this.inputRecoveryEnabled() && ["completed", "interrupted", "failed"].includes(turn.status)) {
+    if (["completed", "interrupted", "failed"].includes(turn.status)) {
       const latest = await this.latestTurn(armed.threadId);
       if (!this.canMonitor() || this.armed()?.resumeTurnId !== resumeTurnId) return "pending";
       if (latest && latest.id !== resumeTurnId && isQuotaFailure(latest)) {
@@ -1105,7 +2061,7 @@ export class AutoResumeController implements vscode.Disposable {
           replayAttempts: 0, replaySourceTurnId: undefined, replayTurnId: undefined, dispatchPending: undefined,
         };
         await this.saveArmed(next);
-        await this.prepareRecoveryInput(next);
+        if (this.inputRecoveryEnabled()) await this.prepareRecoveryInput(next);
         return "rearmed";
       }
     }
@@ -1193,8 +2149,13 @@ export class AutoResumeController implements vscode.Disposable {
     logPrefix: string,
     beforeStartTurn?: () => Promise<void>,
     overrides: CodexTurnStartOverrides = {},
+    existingOwnerOnly = false,
   ): Promise<boolean> {
-    return sendTurnThroughOfficialCodexUi(threadId, prompt, this.output, logPrefix, overrides, beforeStartTurn);
+    // Mounting an editor here would manufacture the very window evidence
+    // that the final guard is supposed to check. For a scoped recovery,
+    // never open/reopen a sidebar or editor to discover an owner.
+    const send = existingOwnerOnly ? trySendTurnThroughExistingOfficialOwner : sendTurnThroughOfficialCodexUi;
+    return send(threadId, prompt, this.output, logPrefix, overrides, beforeStartTurn);
   }
 
   private scheduleNextTick(): void {
@@ -1324,12 +2285,108 @@ export class AutoResumeController implements vscode.Disposable {
     return true;
   }
 
+  /**
+   * Window-local discovery only. A thread/list result is a workspace match,
+   * never enough by itself to identify the window that owns the conversation.
+   */
+  private async collectWindowRecoveries(limits: RateLimitSnapshot | null, onlyThreadId?: string, epoch?: number): Promise<void> {
+    const valid = () => this.canMonitor() && (epoch === undefined || epoch === this.lifecycleEpoch);
+    const windowIds = this.windowConversationIds();
+    if (onlyThreadId) {
+      for (const id of windowIds) if (id !== onlyThreadId) windowIds.delete(id);
+    }
+    if (!windowIds.size) return;
+    const folders = vscode.workspace.workspaceFolders?.map(folder => folder.uri.fsPath) ?? [];
+    if (!folders.length) return;
+    const queued = new Set(this.backlog().map(item => item.threadId.toLowerCase()));
+    if (this.armed()) queued.add(this.armed()!.threadId.toLowerCase());
+    const pending = this.pendingQuotaCandidate();
+    if (pending) queued.add(pending.threadId.toLowerCase());
+    const primerState = this.context.globalState.get<QuotaPrimerState>(QUOTA_PRIMER_STATE_KEY);
+    const journalRead = await readQuotaPrimerSendJournal(this.context.globalStorageUri.fsPath);
+    const journal = journalRead.status === "ready" ? journalRead.journal : undefined;
+    const primerIds = [...(journal?.knownPrimerThreadIds ?? []), ...(journal?.threadId ? [journal.threadId] : []),
+      ...(journal?.pending ? [journal.pending.threadId] : [])];
+    const recentCutoff = Date.now() - Math.max(5,
+      vscode.workspace.getConfiguration("codexAutoResume").get<number>("recentThreadMinutes", 480)) * 60_000;
+    // Only when a current-window editor gives exact ID evidence may we
+    // widen the source filter. Some Remote SSH Codex clients do not report
+    // their conversations as sourceKinds=["vscode"].
+    for (const filterSource of [true, false]) {
+      if ([...windowIds].every(id => queued.has(id))) break;
+      let cursor: string | null = null;
+      const seen = new Set<string>();
+      for (let page = 0; page < 20; page++) {
+        let response: ThreadListResponse;
+        try {
+          response = await this.client!.request<ThreadListResponse>("thread/list", {
+            limit: 100, sortKey: "updated_at", sortDirection: "desc",
+            ...(filterSource ? { sourceKinds: ["vscode"] } : {}),
+            archived: false, ...(cursor ? { cursor } : {}),
+          });
+        } catch (error) {
+          if (!filterSource) throw error;
+          this.output.appendLine("[auto-resume] scoped thread listing unavailable; checking exact current-window tab IDs through an unfiltered source listing");
+          break;
+        }
+      if (!Array.isArray(response?.data)) return;
+      for (const thread of response.data) {
+        if (!thread || typeof thread.id !== "string" || typeof thread.cwd !== "string" ||
+            !windowIds.has(thread.id.toLowerCase()) || queued.has(thread.id.toLowerCase()) ||
+            !isThreadCwdInsideWorkspace(thread.cwd, folders) ||
+            !Number.isFinite(thread.updatedAt) ||
+            thread.updatedAt * 1000 < recentCutoff ||
+            isPrimerThread(thread, primerState, primerIds)) continue;
+        const latest = await this.latestTurn(thread.id);
+        const reason = classifyLimitError(latest);
+        if (!latest || !reason || !valid()) continue;
+        const record: ArmedResume = {
+          threadId: thread.id, cwd: thread.cwd, armedAtMs: Date.now(), windowScoped: true,
+          resetAtMs: this.computeResetAt(limits) ?? 0,
+          interruptedTurnId: latest.id, reason,
+        };
+        // This classification is persisted independently for each source;
+        // unknown input evidence must remain needs_review.
+        const history = await readRecoveryHistory(this.client!, thread.id);
+        record.recoveryPlan = await materializePastedTxt(classifyRecoveryHistory(history, {
+          nowMs: Date.now(), policy: this.userOnlyPolicy(),
+        }));
+        if (!valid()) return;
+        if (!this.windowConversationIds().has(thread.id.toLowerCase()) ||
+            this.pendingQuotaCandidate()?.threadId.toLowerCase() === thread.id.toLowerCase()) continue;
+        const current = this.backlog();
+        const next = enqueueRecovery(current, record, this.armed()?.threadId);
+        if (next.length !== current.length) {
+          await this.saveBacklog(next);
+          queued.add(thread.id.toLowerCase());
+          this.output.appendLine(`[auto-resume] saved window-visible quota-failed thread ${thread.id}; action=${record.recoveryPlan.action}`);
+        }
+      }
+      const nextCursor: string | null = response.nextCursor;
+        if (!nextCursor || seen.has(nextCursor)) break;
+        cursor = nextCursor;
+        seen.add(nextCursor);
+      }
+    }
+  }
+
   private async findInterruptedThread(
     limits: RateLimitSnapshot | null,
     rateLimitsAvailable: boolean,
-  ): Promise<{ thread: CodexThread; turn: CodexTurn; reason: ArmedResume["reason"] } | undefined> {
+  ): Promise<{ thread: CodexThread; turn: CodexTurn; reason: ArmedResume["reason"]; windowScoped?: true } | undefined> {
+    const initialTabs = this.windowConversationIds();
     const thread = await this.findMostRecentThread();
     if (!thread) return undefined;
+    // A queued conversation remains authoritative even when all entries
+    // need Review. Do not create a second Armed or Pending copy of it.
+    if (this.backlog().some(item => item.threadId.toLowerCase() === thread.id.toLowerCase())) return undefined;
+    // Existing single-target monitoring remains compatible with official
+    // sidebar-only Codex sessions (which may not expose any custom editor tab).
+    // When THIS window does have Codex editor tabs, never select a different
+    // window's recent thread merely because it shares the workspace cwd.
+    const localTabs = this.windowConversationIds();
+    const windowScoped = initialTabs.size > 0 || localTabs.size > 0;
+    if (windowScoped && !localTabs.has(thread.id.toLowerCase())) return undefined;
 
     const ageMinutes = (Date.now() - thread.updatedAt * 1000) / 60_000;
     const recentMinutes = Math.max(
@@ -1351,10 +2408,13 @@ export class AutoResumeController implements vscode.Disposable {
     const latest = await this.latestTurn(thread.id);
     this.logObservation(thread, latest, limits);
     if (!latest) return undefined;
+    const finalTabs = this.windowConversationIds();
+    const scoped = windowScoped || finalTabs.size > 0;
+    if (scoped && !finalTabs.has(thread.id.toLowerCase())) return undefined;
 
     const explicitReason = classifyLimitError(latest);
     if (explicitReason) {
-      return { thread, turn: latest, reason: explicitReason };
+      return { thread, turn: latest, reason: explicitReason, ...(scoped ? { windowScoped: true } : {}) };
     }
 
     const interruptedWithoutStructuredError =
@@ -1369,6 +2429,7 @@ export class AutoResumeController implements vscode.Disposable {
           cwd: thread.cwd,
           turnId: latest.id,
           observedAtMs: Date.now(),
+          ...(scoped ? { windowScoped: true } : {}),
         });
         this.output.appendLine(
           `[auto-resume] latest turn ${latest.id} is ${latest.status}, and its quota cause is unconfirmed; saved it as a pending quota candidate instead of risking a manual-stop false positive`,
@@ -1429,34 +2490,59 @@ export class AutoResumeController implements vscode.Disposable {
       ...(journal?.pending ? [journal.pending.threadId] : [])];
     const recentMinutes = Math.max(5, vscode.workspace.getConfiguration("codexAutoResume").get<number>("recentThreadMinutes", 480));
     const recentCutoffMs = Date.now() - recentMinutes * 60_000;
+    // A cwd match establishes workspace membership, NOT window ownership.
+    // If this window has explicit Codex editor tabs, require their exact IDs
+    // during selection so a newer foreign thread never hides local work.
+    const visibleIds = this.windowConversationIds();
+    const modes = [
+      { exact: true, filterSource: true },
+      { exact: false, filterSource: true },
+      ...(visibleIds.size ? [{ exact: false, filterSource: false }] : []),
+    ];
+    let best: CodexThread | undefined;
+    let bestMode: "workspace-root" | "workspace-descendant" | "window-visible-other-source" | undefined;
     let staleExact: CodexThread | undefined;
-    for (const exact of [true, false]) {
+    for (const { exact, filterSource } of modes) {
       let cursor: string | null = null;
       const seen = new Set<string>();
-      // Bound work even if an old server returns a nonterminating cursor chain.
+      // The server sorts by updated_at. Find the freshest eligible entry from
+      // EACH source/query mode, then compare across modes. Previously the first
+      // nonstale exact-cwd match returned immediately and could hide a much
+      // newer quota-failed descendant of another root in a multi-root workspace.
       for (let page = 0; page < 20; page += 1) {
-        const response: ThreadListResponse = await this.client!.request<ThreadListResponse>("thread/list", {
-          limit: exact ? 20 : 100, sortKey: "updated_at", sortDirection: "desc",
-          sourceKinds: ["vscode"], ...(exact ? { cwd: folders } : {}), archived: false,
-          ...(cursor ? { cursor } : {}),
-        });
+        let response: ThreadListResponse;
+        try {
+          response = await this.client!.request<ThreadListResponse>("thread/list", {
+            limit: exact ? 20 : 100, sortKey: "updated_at", sortDirection: "desc",
+            ...(filterSource ? { sourceKinds: ["vscode"] } : {}),
+            ...(exact ? { cwd: folders } : {}), archived: false,
+            ...(cursor ? { cursor } : {}),
+          });
+        } catch (error) {
+          if (!filterSource || visibleIds.size === 0) throw error;
+          this.output.appendLine("[auto-resume] scoped thread listing failed; falling back only for verified current-window tab IDs");
+          break;
+        }
         if (!Array.isArray(response?.data)) return undefined;
+        let candidate: CodexThread | undefined;
         for (const thread of response.data) {
           if (!thread || typeof thread.id !== "string" || typeof thread.cwd !== "string" ||
               !Number.isFinite(thread.updatedAt) || isPrimerThread(thread, primerState, hostIds) ||
-              !isThreadCwdInsideWorkspace(thread.cwd, folders)) continue;
+              !isThreadCwdInsideWorkspace(thread.cwd, folders) ||
+              (visibleIds.size > 0 && !visibleIds.has(thread.id.toLowerCase()))) continue;
           if (thread.updatedAt * 1000 < recentCutoffMs) {
-            if (exact && !staleExact) staleExact = thread;
+            if (exact && (!staleExact || thread.updatedAt > staleExact.updatedAt)) staleExact = thread;
             continue;
           }
-          if (!exact) {
-            const key = `workspace-fallback:${thread.id}:${thread.cwd}`;
-            if (key !== this.lastThreadSelectionDiagnostic) {
-              this.output.appendLine(`[auto-resume] selected recent workspace-descendant thread ${thread.id} after exact lookup`);
-              this.lastThreadSelectionDiagnostic = key;
-            }
-          } else this.lastThreadSelectionDiagnostic = undefined;
-          return thread;
+          if (!candidate || thread.updatedAt > candidate.updatedAt) candidate = thread;
+        }
+        if (candidate) {
+          if (!best || candidate.updatedAt > best.updatedAt) {
+            best = candidate;
+            bestMode = exact ? "workspace-root" : filterSource
+              ? "workspace-descendant" : "window-visible-other-source";
+          }
+          break;
         }
         const next = response.nextCursor;
         if (!next || seen.has(next)) break;
@@ -1464,7 +2550,17 @@ export class AutoResumeController implements vscode.Disposable {
         cursor = next;
       }
     }
-    // Preserve the previous stale-thread diagnostic path; it never arms stale work.
+    if (best) {
+      const diagnosticKey = `selected:${best.id}:${bestMode}`;
+      if (this.lastThreadSelectionDiagnostic !== diagnosticKey) {
+        this.output.appendLine(
+          `[auto-resume] selected newest eligible ${bestMode} thread ${best.id} across workspace listing modes`,
+        );
+        this.lastThreadSelectionDiagnostic = diagnosticKey;
+      }
+      return best;
+    }
+    // Stale exact threads may be displayed in diagnostics, never armed.
     return staleExact;
   }
 
@@ -1501,47 +2597,71 @@ export class AutoResumeController implements vscode.Disposable {
   }
 
   private renderStatus(): void {
+    if (this.sharedState && this.stateOperation.getStore()) {
+      this.stateOperation.exit(() => this.renderStatus());
+      return;
+    }
     this.statusBar.command = "codexAutoResume.status";
     if (!this.enabled()) {
       this.statusBar.text = "$(circle-slash) Codex Resume: Off";
       this.statusBar.tooltip = "Codex Auto Resume is disabled";
       return;
     }
-    const armed = this.armed();
+    let armed: ArmedResume | undefined;
+    let pending: PendingQuotaInterruption | undefined;
+    let queued: number;
+    try {
+      const state = this.recoveryState();
+      armed = state.armed;
+      pending = state.pending;
+      queued = state.backlog.length;
+    } catch {
+      // Damaged state must not crash extension activation or be silently
+      // discarded. Show a warning and leave the saved bytes untouched.
+      this.statusBar.text = "$(warning) Codex Resume: Queue Invalid";
+      this.statusBar.tooltip = "Saved recovery state is invalid or its persistence is uncertain; no automatic recovery will run. Inspect Output.";
+      return;
+    }
     if (!armed) {
-      const pending = this.pendingQuotaCandidate();
       if (pending) {
         this.statusBar.text = "$(sync) Codex Resume: Quota Check";
         this.statusBar.tooltip = `Interrupted turn ${pending.turnId} is waiting for account quota confirmation`;
         return;
       }
-      this.statusBar.text = "$(eye) Codex Resume: Monitoring";
-      this.statusBar.tooltip = "Watching for a Codex usage-limit interruption";
+      this.statusBar.text = queued ? `$(list-ordered) Codex Resume: ${queued} queued` : "$(eye) Codex Resume: Monitoring";
+      this.statusBar.tooltip = queued ? `${queued} window-visible interrupted conversations saved` : "Watching for a Codex usage-limit interruption";
       return;
     }
     if (armed.resumeTurnId || armed.dispatchPending) {
-      this.statusBar.text = "$(sync) Codex Resume: Verifying";
+      this.statusBar.text = queued ? `$(sync) Codex Resume: Verifying (+${queued})` : "$(sync) Codex Resume: Verifying";
       this.statusBar.tooltip = `Continuation ${armed.resumeTurnId ?? "dispatch pending"} is being verified; no duplicate continuation will be sent`;
       return;
     }
-    if (this.inputRecoveryEnabled() && !armed.recoveryPlan) {
+    const inputAware = Boolean(armed.recoveryPlan) ||
+      vscode.workspace.getConfiguration("codexAutoResume").get<boolean>("inputRecovery.enabled", true);
+    if (inputAware && !armed.recoveryPlan) {
       this.statusBar.text = "$(sync) Codex Resume: Classifying";
       this.statusBar.tooltip = "Quota-failed turn saved; examining complete input history. No recovery action is confirmed yet.";
       return;
     }
-    if (this.inputRecoveryEnabled() && armed.recoveryPlan?.action === "needs_review") {
+    if (inputAware && armed.recoveryPlan?.action === "needs_review") {
       const blocked = armed.recoveryPlan.reason.startsWith("attachment_");
-      this.statusBar.text = blocked ? "$(warning) Codex Resume: TXT Blocked" : "$(warning) Codex Resume: Review Input";
+      this.statusBar.text = queued ? `$(warning) Codex Resume: Review (+${queued})` : blocked ? "$(warning) Codex Resume: TXT Blocked" : "$(warning) Codex Resume: Review Input";
       this.statusBar.tooltip = blocked
         ? `TXT attachment could not be safely replayed (${armed.recoveryPlan.reason}). Click to inspect; Review cannot bypass integrity checks.`
         : `Recovery is retained, not sent: ${armed.recoveryPlan.reason}. Click to review.`;
       this.statusBar.command = blocked ? "codexAutoResume.inspectRecoveryInput" : "codexAutoResume.reviewRecoveryInput";
       return;
     }
-    this.statusBar.text = this.availabilityCandidate
+    if (this.uiTransportBlock) {
+      this.statusBar.text = "$(warning) Codex Resume: UI Unavailable";
+      this.statusBar.tooltip = `Official UI transport unavailable (${this.uiTransportBlock.stage}); recovery retained. Run Inspect IPC Owners (Read-Only).`;
+      return;
+    }
+    this.statusBar.text = queued ? `$(clock) Codex Resume: Armed (+${queued})` : this.availabilityCandidate
       ? "$(sync) Codex Resume: Confirming availability"
       : "$(clock) Codex Resume: Armed (awaiting availability)";
-    this.statusBar.tooltip = `Thread ${armed.threadId}; expected backend reset ${new Date(armed.resetAtMs).toLocaleString()}; confirmed quota availability can resume earlier`;
+    this.statusBar.tooltip = `Thread ${armed.threadId}; backend reset ${armed.resetAtMs > 0 ? new Date(armed.resetAtMs).toLocaleString() : "not supplied"}; sending requires confirmed quota availability`;
 
   }
 }
@@ -1572,10 +2692,21 @@ function formatThreadSource(source: unknown): string {
 }
 
 function classifyLimitError(turn: CodexTurn | undefined): ArmedResume["reason"] | undefined {
-  const info = turn?.error?.codexErrorInfo;
+  if (!turn || !["failed", "interrupted"].includes(turn.status)) return undefined;
+  const info = turn.error?.codexErrorInfo;
   if (info === "usageLimitExceeded") return "usageLimitExceeded";
   if (info === "rateLimitExceeded") return "rateLimitExceeded";
   return undefined;
+}
+
+/** Preserve a formerly confirmed exact interruption when the backend
+ * temporarily omits its error, but never accept contradictory errors or
+ * an account-only record lacking an exact Turn. */
+function hasQuotaInterruptionEvidence(armed: ArmedResume, turn: CodexTurn): boolean {
+  if (!["failed", "interrupted"].includes(turn.status)) return false;
+  if (classifyLimitError(turn)) return true;
+  return turn.error === null && armed.interruptedTurnId === turn.id &&
+    (armed.reason === "usageLimitExceeded" || armed.reason === "rateLimitExceeded");
 }
 
 function stableObservationKey(

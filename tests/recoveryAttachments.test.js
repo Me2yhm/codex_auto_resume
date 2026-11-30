@@ -110,7 +110,28 @@ test("a symlink to a non-attachment file is rejected", async t => {
   const target = path.join(home, "private.txt");
   await fs.writeFile(target, "private material");
   await fs.unlink(file);
-  await fs.symlink(target, file);
+  try {
+    await fs.symlink(target, file);
+  } catch (error) {
+    if (process.platform === "win32" && error.code === "EPERM") {
+      t.skip("Windows file symlinks require Developer Mode or SeCreateSymbolicLinkPrivilege; directory junction covered separately");
+      return;
+    }
+    throw error;
+  }
+  const p = await materializePastedTxt(classify(message(file)), undefined, home);
+  assert.equal(p.reason, "attachment_unsafe_reference");
+  assert.equal(replayText(p), undefined);
+});
+
+test("a linked session directory pointing outside the attachment root is rejected", async t => {
+  const { home, file, folder } = await fixture(t);
+  const target = path.join(home, "outside-session");
+  await fs.mkdir(target);
+  await fs.writeFile(path.join(target, "Pasted text.txt"), "outside attachment root");
+  await fs.rm(folder, { recursive: true });
+  // NTFS directory junctions do not require the file-symlink privilege.
+  await fs.symlink(target, folder, process.platform === "win32" ? "junction" : "dir");
   const p = await materializePastedTxt(classify(message(file)), undefined, home);
   assert.equal(p.reason, "attachment_unsafe_reference");
   assert.equal(replayText(p), undefined);

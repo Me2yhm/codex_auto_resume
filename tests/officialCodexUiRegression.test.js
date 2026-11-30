@@ -56,7 +56,9 @@ async function transport(t, options = {}) {
         response.result = { clientId: "resume-observer" };
       } else if (frame.method === "thread-owner-discovery") {
         const owner = options.owners ? options.owners[ownerReads++] : OWNER_ID;
-        response = owner
+        response = options.malformedOwner
+          ? { ...response, handledByClientId: options.malformedOwner === "self" ? "resume-observer" : undefined }
+          : owner
           ? { ...response, handledByClientId: owner }
           : { ...response, resultType: "error", error: options.discoveryError ?? "no-client-found" };
       } else {
@@ -85,7 +87,7 @@ async function transport(t, options = {}) {
         connectionPaths.push(socketPath);
         const socket = new FakeSocket();
         sockets.push(socket);
-        queueMicrotask(() => socket.emit("connect"));
+        if (!options.skipConnect) queueMicrotask(() => socket.emit("connect"));
         return socket;
       },
     },
@@ -235,7 +237,7 @@ test("the Auto Resume IPC observer declines requests to own conversations", asyn
 
 test("ambiguous protocol versions fail closed before any IPC request", async (t) => {
   const h = await transport(t, { bundleSource: '({"thread-owner-discovery":1,"thread-follower-start-turn":2,"nested":{"thread-follower-start-turn":3}})' });
-  await assert.rejects(finishWithFakeTime(t, h.official.sendTurnThroughOfficialCodexUi(THREAD_ID, PROMPT, h.output, "auto-resume")), /Ambiguous Codex UI IPC versions/);
+  await assert.rejects(finishWithFakeTime(t, h.official.sendTurnThroughOfficialCodexUi(THREAD_ID, PROMPT, h.output, "auto-resume")), /transport unavailable before submission \(protocol\)/);
   assert.equal(h.frames.length, 0);
   assert.equal(h.sockets.length, 0);
 });
@@ -297,4 +299,129 @@ test("direct IPC client rejects attachments unless the exact inspected UI protoc
     }],
   }), error => error.code === "pasted-text-attachments-unsupported");
   assert.equal(h.frames.length, 0);
+});
+
+const OWNER_PROBE_A = "11111111-1111-4111-8111-111111111111";
+const OWNER_PROBE_B = "22222222-2222-4222-8222-222222222222";
+
+test("read-only owner probe works with owner protocol alone; only initialization and discovery are sent", async t => {
+  const h=await transport(t,{bundleSource:'({"thread-owner-discovery":13})',owners:[OWNER_ID,undefined]});
+  const report=await h.ipc.probeCodexUiOwners([OWNER_PROBE_A,OWNER_PROBE_B],"/mock/owner-probe.sock");
+  assert.equal(report.status,"ready");
+  assert.equal(report.ownerDiscoveryVersion,13);
+  assert.deepEqual(report.rows.map(x=>x.status),["owner_found","no_owner"]);
+  assert.match(report.rows[0].ownerFingerprint,/^[0-9a-f]{24}$/);
+  assert.deepEqual(h.frames.map(x=>x.method),["initialize","thread-owner-discovery","thread-owner-discovery"]);
+  assert.deepEqual(h.frames.slice(1).map(x=>x.params.conversationId),[OWNER_PROBE_A,OWNER_PROBE_B]);
+  assert.equal(h.sockets[0].destroyed,true);
+  assert.equal(h.vscode.executedCommands.length,0);
+  assert.equal(h.logs.length,0);
+  assert.ok(!JSON.stringify(report).includes(OWNER_ID));
+});
+
+test("read-only owner probe rejects invalid or duplicate targets and ambiguous version before connection", async t => {
+  const h=await transport(t,{bundleSource:'({"thread-owner-discovery":1,"nested":{"thread-owner-discovery":2}})'});
+  for(const ids of [["bad"],[OWNER_PROBE_A,OWNER_PROBE_A],Array.from({length:7},(_,i)=>"00000000-0000-4000-8000-"+String(i).padStart(12,"0"))]){
+    assert.equal((await h.ipc.probeCodexUiOwners(ids)).status,"invalid_targets");
+  }
+  assert.equal((await h.ipc.probeCodexUiOwners([OWNER_PROBE_A])).status,"protocol_unavailable");
+  assert.equal(h.sockets.length,0);
+  assert.equal(h.frames.length,0);
+});
+
+test("unexpected owner error is unavailable, not no-owner; remaining targets stay unqueried", async t => {
+  const h=await transport(t,{owners:[],discoveryError:"SECRET_UPSTREAM_MESSAGE"});
+  const result=await h.ipc.probeCodexUiOwners([OWNER_PROBE_A,OWNER_PROBE_B]);
+  assert.equal(result.status,"transport_unavailable");
+  assert.deepEqual(result.rows,[{status:"unavailable"},{status:"not_queried"}]);
+  assert.ok(!JSON.stringify(result).includes("SECRET"));
+  assert.equal(h.frames.length,2);
+  assert.equal(h.sockets[0].destroyed,true);
+});
+
+test("read-only IPC connection rejects startTurn before any request or connection",async t=>{
+  const h=await transport(t);
+  const client=new h.ipc.CodexUiIpcClient(h.output,"/mock/probe",true);
+  await assert.rejects(client.startTurn(OWNER_PROBE_A,PROMPT,VERSIONS),/read-only/);
+  assert.equal(h.sockets.length,0);
+  assert.equal(h.frames.length,0);
+  client.dispose();
+});
+
+test("read-only owner probe bounds connection establishment and closes the socket", async t=>{
+  const h=await transport(t,{skipConnect:true});
+  const result=await finishWithFakeTime(t,h.ipc.probeCodexUiOwners([OWNER_PROBE_A]));
+  assert.equal(result.status,"transport_unavailable");
+  assert.deepEqual(result.rows,[{status:"not_queried"}]);
+  assert.equal(h.frames.length,0);
+  assert.equal(h.sockets[0].destroyed,true);
+});
+
+test("read-only owner probe does not reconnect a closed diagnostic connection",async t=>{
+  const h=await transport(t);
+  const client=new h.ipc.CodexUiIpcClient(h.output,"/mock/probe",true);
+  await client.connect();
+  h.sockets[0].destroy();
+  await assert.rejects(client.discoverOwner(OWNER_PROBE_A,VERSIONS.ownerDiscovery),/already closed/);
+  assert.equal(h.sockets.length,1);
+  assert.deepEqual(h.frames.map(frame=>frame.method),["initialize"]);
+  client.dispose();
+});
+
+test("empty target list checks owner protocol offline and never opens a socket",async t=>{
+  const h=await transport(t,{bundleSource:'({"thread-owner-discovery":13})'});
+  assert.deepEqual(await h.ipc.probeCodexUiOwners([]),{status:"no_targets",ownerDiscoveryVersion:13,rows:[]});
+  assert.equal(h.sockets.length,0);
+});
+test("unknown owner protocol is reported even with no exact editor targets",async t=>{
+  const unsupported=await transport(t,{bundleSource:'({"unrelated":1})'});
+  assert.deepEqual(await unsupported.ipc.probeCodexUiOwners([]),{status:"protocol_unavailable",rows:[]});
+  assert.equal(unsupported.sockets.length,0);
+});
+
+const {OfficialUiPreSendUnavailable}=require("../dist/officialUiTransportError");
+
+for (const method of ["sendTurnThroughOfficialCodexUi","trySendTurnThroughExistingOfficialOwner"]) {
+  test(method+" distinguishes unsupported protocol from definitive no owner",async t=>{
+    const h=await transport(t,{bundleSource:'({"unrelated":1})'});
+    await assert.rejects(h.official[method](THREAD_ID,PROMPT,h.output,"transport-test"),error=>
+      error instanceof OfficialUiPreSendUnavailable && error.stage==="protocol");
+    assert.equal(h.frames.length,0);
+    assert.equal(h.sockets.length,0);
+    assert.equal(h.vscode.executedCommands.length,0);
+  });
+  test(method+" distinguishes an owner query failure from no owner",async t=>{
+    const h=await transport(t,{owners:[],discoveryError:"SECRET_UPSTREAM_ERROR"});
+    await assert.rejects(finishWithFakeTime(t,h.official[method](THREAD_ID,PROMPT,h.output,"transport-test")),error=>
+      error instanceof OfficialUiPreSendUnavailable && error.stage==="owner_discovery" && !error.message.includes("SECRET"));
+    assert.equal(h.frames.filter(x=>x.method==="thread-follower-start-turn").length,0);
+    assert.equal(h.sockets[0].destroyed,true);
+  });
+}
+
+for(const malformedOwner of ["self","missing"]){
+  test("ordinary owner lookup rejects malformed success "+malformedOwner+" rather than returning no-owner",async t=>{
+    const h=await transport(t,{malformedOwner});
+    await assert.rejects(h.official.trySendTurnThroughExistingOfficialOwner(THREAD_ID,PROMPT,h.output,"test"),
+      e=>e instanceof OfficialUiPreSendUnavailable && e.stage==="owner_discovery");
+    assert.deepEqual(h.frames.map(x=>x.method),["initialize","thread-owner-discovery"]);
+    assert.equal(h.sockets[0].destroyed,true);
+  });
+}
+
+test("ordinary UI connection timeout is bounded and known-unsent",async t=>{
+  const h=await transport(t,{skipConnect:true});
+  await assert.rejects(finishWithFakeTime(t,h.official.trySendTurnThroughExistingOfficialOwner(THREAD_ID,PROMPT,h.output,"test")),
+    e=>e instanceof OfficialUiPreSendUnavailable && e.stage==="owner_discovery");
+  assert.equal(h.frames.length,0);
+  assert.equal(h.sockets[0].destroyed,true);
+});
+
+test("a lost IPC connection after owner discovery cannot reconnect and reuse a stale owner",async t=>{
+  const h=await transport(t);
+  await assert.rejects(h.official.trySendTurnThroughExistingOfficialOwner(THREAD_ID,PROMPT,h.output,"test",{},async()=>{
+    h.sockets[0].destroy();
+  }),e=>!(e instanceof OfficialUiPreSendUnavailable) && /already closed/.test(e.message));
+  assert.equal(h.sockets.length,1);
+  assert.deepEqual(h.frames.map(x=>x.method),["initialize","thread-owner-discovery"]);
 });
