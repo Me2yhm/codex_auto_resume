@@ -107,7 +107,19 @@ export class SharedAppServerBinding {
       this.pending.set(msg.id, { kind: "initialize", serial });
       return;
     }
-    if (!this.initialized) { this.close(); return; }
+    const readOnly = READ_ONLY.has(msg.method) ||
+      (msg.method === "account/read" && [undefined,null,false].includes(params.refreshToken as undefined | null | false));
+    // Real official IDE pipelines config/read behind initialize before
+    // the response arrives. Accept only recognized reads during that
+    // handshake; a resume, mutation or uninitialized client is still
+    // forbidden. An unsuccessful initialize retires the entire epoch.
+    if (!this.initialized) {
+      if (readOnly && [...this.pending.values()].some(row => row.kind === "initialize")) {
+        this.pending.set(msg.id, { kind: "read", serial });
+        return;
+      }
+      this.close(); return;
+    }
     if (msg.method === "thread/resume") {
       if (!target) { this.close(); return; }
       this.invalidateThread(target);
@@ -118,7 +130,7 @@ export class SharedAppServerBinding {
       } catch { this.close(); }
       return;
     }
-    if (READ_ONLY.has(msg.method) || (msg.method === "account/read" && [undefined,null,false].includes(params.refreshToken as undefined | null | false))) {
+    if (readOnly) {
       this.pending.set(msg.id, { kind: "read", serial });
       return;
     }

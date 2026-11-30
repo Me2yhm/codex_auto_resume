@@ -92,3 +92,29 @@ test("duplicate request IDs or unknown response identity retire connection perma
   assert(!b.connected);assert(!b.isCurrent(s));
   const c=open();c.observeServer({id:77,result:{}});assert(!c.connected);
 });
+
+test("actual IDE startup can pipeline only safe reads behind initialize",()=>{
+  const b=new SharedAppServerBinding(SERVER,WINDOW);
+  b.observeClient({id:1,method:"initialize",params:{}});
+  b.observeClient({id:2,method:"config/read",params:{}});
+  assert(!b.connected);assert.equal(b.capture(A),undefined);
+  b.observeServer({id:1,result:{}});
+  b.observeServer({id:2,result:{}});
+  assert(b.connected);assert(subscribe(b,3));
+  const c=new SharedAppServerBinding(SERVER,WINDOW);
+  c.observeClient({id:1,method:"initialize"});
+  request(c,2);
+  c.observeServer({id:1,result:{}});response(c,2);
+  assert(!c.connected);assert.equal(c.capture(A),undefined);
+  const d=new SharedAppServerBinding(SERVER,WINDOW);
+  d.observeClient({id:1,method:"config/read"});
+  d.observeClient({id:2,method:"initialize"});
+  d.observeServer({id:2,result:{}});
+  assert(!d.connected);
+  const e=new SharedAppServerBinding(SERVER,WINDOW);
+  e.observeClient({id:1,method:"initialize"});
+  e.observeClient({id:2,method:"config/read"});
+  e.observeServer({id:1,error:{code:-32600}});
+  e.observeServer({id:2,result:{}});
+  assert(!e.connected);
+});
