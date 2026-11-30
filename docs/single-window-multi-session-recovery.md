@@ -150,3 +150,31 @@ reload; no synthetic success is reported. Same-controller stale transitions
 are rejected. This closes the two-write crash window but does NOT provide
 a compare-and-swap transaction across independent VS Code extension-host
 Memento caches. Cross-window persistence isolation remains a release gate.
+
+## Shared workspace file transaction (experimental)
+
+For hosts that expose VS Code's workspace `storageUri`, the authoritative
+snapshot is now stored under `storageUri/recovery-state.v2/data/state.json`.
+It is not synchronized through Memento. The legacy keys (including
+`recoveryState.v1`) are migration-only; do not downgrade or delete this
+directory while recovery is outstanding. If a different nonempty legacy
+cache conflicts with the migrated snapshot, that host fails closed and
+preserves its old data for inspection. Empty windows without a storageUri
+retain Memento-only behavior.
+
+Writes use a process-owned local filesystem lock and an exact revision
+compare-and-swap. The lock is installed as a populated directory by rename,
+held only during local synchronous file operations, and released by rename
+to a unique directory. Only an owner PID proven dead can be retired; its
+nonempty retirement directory is retained to fence delayed contenders.
+Updates fsync the temporary snapshot before atomic replacement. An
+unavailable or corrupt storage path cannot authorize a send. A competing
+revision aborts the current operation, including stale Review and pre-send
+checks, and the next poll starts with fresh evidence.
+
+The persisted snapshot belongs to the same VS Code workspace storage
+location/profile, not to a globally authoritative window identity. No lock
+is held across RPC, IPC or human dialogs. Native Windows/Remote SSH
+extension-host storageUri equivalence, local-filesystem rename behavior,
+and crash/restart acceptance are still required. This is process-crash
+protection, not a claim of power-loss durability on every filesystem.

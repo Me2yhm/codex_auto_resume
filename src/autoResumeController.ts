@@ -1,5 +1,6 @@
 import * as path from "path";
 import { createHash } from "crypto";
+import { AsyncLocalStorage } from "async_hooks";
 import * as vscode from "vscode";
 import {
   classifyRecoveryHistory, hasUnambiguousInputProgress, isQuotaFailure, recoveryDiagnostic,
@@ -13,6 +14,7 @@ import { classifyQuotaAvailability } from "./quotaAvailability";
 import { RecoveryCoordinator } from "./recoveryCoordination";
 import { enqueueRecovery, recoveryQueueSummary, selectNextRecovery } from "./recoveryQueue";
 import { RECOVERY_STATE_KEY, readRecoveryState, sameRecoveryState, validateRecoveryState, type RecoveryState } from "./recoveryState";
+import { SharedRecoveryStore, RecoveryStateConflict, type SharedRecoverySnapshot } from "./sharedRecoveryStore";
 import { isPrimerThread } from "./primerIdentity";
 import { readQuotaPrimerSendJournal } from "./quotaPrimerSendJournal";
 import { claimWorkResume, readWorkResumeDispatch } from "./workRecoveryDispatch";
@@ -33,7 +35,7 @@ import {
   ThreadTurnsListResponse,
 } from "./types";
 
- const RECOVERY_DECISIONS_KEY = "codexAutoResume.recoveryDecisionHistory";
+const RECOVERY_DECISIONS_KEY = "codexAutoResume.recoveryDecisionHistory";
 const MAX_RECOVERY_DECISIONS = 32;
 
 interface RecoveryDecisionRecord {
@@ -59,6 +61,8 @@ class WorkContinuationPreflightCancelled extends Error {}
 
 export class AutoResumeController implements vscode.Disposable {
   private readonly recovery: RecoveryCoordinator;
+  private readonly sharedState?: SharedRecoveryStore;
+  private readonly stateOperation = new AsyncLocalStorage<{ snapshot?: SharedRecoverySnapshot }>();
   private coordinationUnavailable = false;
   private reviewingInput = false;
   private enrollingRecovery = false;
@@ -70,7 +74,7 @@ export class AutoResumeController implements vscode.Disposable {
   private disposed = false;
   private lifecycleEpoch = 0;
   private tickEpoch?: number;
-  private availabilityCandidate?: { threadId: string; armedAtMs: number; observedAtMs: number };
+  private availabilityCandidate?: { threadId: string; armedAtMs: number; observedAtMs: number; evidence?: string };
   private lastObservation?: string;
   private lastUnconfirmedLegacyThread?: string;
   private lastResumeObservation?: string;
@@ -85,6 +89,12 @@ export class AutoResumeController implements vscode.Disposable {
     private readonly context: vscode.ExtensionContext,
     private readonly output: vscode.OutputChannel,
   ) {
+    // VS Code assigns the same workspace storage location to hosts sharing
+    // that workspace/profile. Empty windows without a storageUri retain
+    // their legacy Memento; they cannot discover workspace work.
+    if (context.storageUri) {
+      this.sharedState = new SharedRecoveryStore(path.join(context.storageUri.fsPath, "recovery-state.v2"), context.workspaceState);
+    }
     this.recovery = new RecoveryCoordinator(
       context.globalStorageUri.fsPath,
       vscode.workspace.workspaceFile?.fsPath ?? (vscode.workspace.workspaceFolders ?? []).map(folder => folder.uri.fsPath).join("|"),
@@ -128,6 +138,10 @@ export class AutoResumeController implements vscode.Disposable {
   }
 
   async disable(): Promise<void> {
+    return this.runStateOperation(() => this.disableOperation());
+  }
+
+  private async disableOperation(): Promise<void> {
     this.lifecycleEpoch += 1;
     await vscode.workspace.getConfiguration("codexAutoResume").update("enabled", false, vscode.ConfigurationTarget.Global);
     if (this.timer) clearTimeout(this.timer);
@@ -516,6 +530,10 @@ export class AutoResumeController implements vscode.Disposable {
    * Never submit or approve input from this command.
    */
   async enrollRecoveryConversation(): Promise<void> {
+    return this.runStateOperation(() => this.enrollRecoveryOperation());
+  }
+
+  private async enrollRecoveryOperation(): Promise<void> {
     if (!this.canMonitor() || this.running || this.reviewingInput || this.enrollingRecovery) {
       void vscode.window.showWarningMessage("Enable Auto Resume and wait for its current operation to finish before enrolling a conversation.");
       return;
@@ -592,7 +610,11 @@ export class AutoResumeController implements vscode.Disposable {
   }
 
   async resumeNow(): Promise<void> {
-    if (this.enrollingRecovery || this.reviewingInput) {
+    return this.runStateOperation(() => this.resumeNowOperation());
+  }
+
+  private async resumeNowOperation(): Promise<void> {
+    if (this.enrollingRecovery || this.reviewingInput || this.running) {
       void vscode.window.showWarningMessage("Wait for the current recovery operation to finish.");
       return;
     }
@@ -712,9 +734,22 @@ export class AutoResumeController implements vscode.Disposable {
       (this.tickEpoch === undefined || this.tickEpoch === this.lifecycleEpoch);
   }
 
+  private runStateOperation<T>(work: () => Promise<T>): Promise<T> {
+    return this.sharedState ? this.stateOperation.run({}, work) : work();
+  }
+
   private recoveryState(): RecoveryState {
     if (this.stateWriteFailed) throw new Error("Recovery state persistence is uncertain; reload before retrying");
-    return readRecoveryState(this.context.workspaceState);
+    if (!this.sharedState) return readRecoveryState(this.context.workspaceState);
+    const latest = this.sharedState.read();
+    const operation = this.stateOperation.getStore();
+    if (operation) {
+      if (operation.snapshot && operation.snapshot.revision !== latest.revision) {
+        throw new RecoveryStateConflict("Recovery state changed during this operation");
+      }
+      operation.snapshot = latest;
+    }
+    return latest.state;
   }
 
   private armed(): ArmedResume | undefined {
@@ -725,10 +760,9 @@ export class AutoResumeController implements vscode.Disposable {
     return this.recoveryState().backlog;
   }
 
-  /** One Memento update commits the whole queue transition. A rejected
-   * write may have changed the extension host's cache, so never dispatch
-   * from it again before reload. This is NOT a cross-host CAS primitive.
-   */
+  /** Commit the whole queue under the operation's revision CAS. The
+   * workspace file store is authoritative; Memento is migration-only
+   * when storageUri is available. */
   private async saveRecoveryState(patch: Partial<RecoveryState>, expected?: RecoveryState): Promise<void> {
     if (this.stateWriteInProgress) throw new Error("Concurrent recovery state update blocked");
     const current = this.recoveryState();
@@ -736,9 +770,16 @@ export class AutoResumeController implements vscode.Disposable {
     const next = validateRecoveryState({ ...current, ...patch, schemaVersion: 1 });
     this.stateWriteInProgress = true;
     try {
-      await this.context.workspaceState.update(RECOVERY_STATE_KEY, next);
+      if (this.sharedState) {
+        const operation = this.stateOperation.getStore();
+        if (!operation?.snapshot) throw new Error("Recovery write requires a revision-bound operation");
+        const committed = this.sharedState.commit(operation.snapshot.revision, next);
+        operation.snapshot = committed;
+      } else {
+        await this.context.workspaceState.update(RECOVERY_STATE_KEY, next);
+      }
     } catch (error) {
-      this.stateWriteFailed = true;
+      if (!(error instanceof RecoveryStateConflict)) this.stateWriteFailed = true;
       this.availabilityCandidate = undefined;
       throw error;
     } finally {
@@ -1014,6 +1055,9 @@ export class AutoResumeController implements vscode.Disposable {
    * Never switch away from a dispatch that could already have been delivered.
    */
   private async selectRecoveryForReview(): Promise<boolean> {
+    if (this.sharedState && !this.stateOperation.getStore()) {
+      return this.runStateOperation(() => this.selectRecoveryForReview());
+    }
     const snapshot = this.recoveryState();
     const { backlog, armed: current } = snapshot;
     if (!backlog.length) {
@@ -1051,6 +1095,10 @@ export class AutoResumeController implements vscode.Disposable {
 
   /** An explicit per-input choice queues an action; it never bypasses quota guards. */
   async reviewRecoveryInput(): Promise<void> {
+    return this.runStateOperation(() => this.reviewRecoveryOperation());
+  }
+
+  private async reviewRecoveryOperation(): Promise<void> {
     if (this.reviewingInput || this.enrollingRecovery || this.running) {
       void vscode.window.showWarningMessage("Wait for the current recovery operation to finish before reviewing input.");
       return;
@@ -1185,6 +1233,10 @@ export class AutoResumeController implements vscode.Disposable {
       this.availabilityCandidate = undefined;
       this.renderStatus();
       void vscode.window.showInformationMessage(`Saved recovery action: ${action}. Two fresh available-quota reads are still required; nothing was sent by this command.`);
+    } catch (error) {
+      if (!(error instanceof RecoveryStateConflict)) throw error;
+      this.availabilityCandidate = undefined;
+      void vscode.window.showWarningMessage("Another window changed recovery state; the stale review was not applied. Review the latest input.");
     } finally {
       this.reviewingInput = false;
       this.scheduleNextTick();
@@ -1208,6 +1260,10 @@ export class AutoResumeController implements vscode.Disposable {
   }
 
   private async tick(): Promise<void> {
+    return this.runStateOperation(() => this.tickOperation());
+  }
+
+  private async tickOperation(): Promise<void> {
     if (!this.enabled() || this.disposed || this.running || this.enrollingRecovery || this.reviewingInput) return;
     this.running = true;
     this.tickEpoch = this.lifecycleEpoch;
@@ -1319,6 +1375,10 @@ export class AutoResumeController implements vscode.Disposable {
       if (this.canMonitor()) await this.collectWindowRecoveries(limits);
     } catch (error) {
       this.availabilityCandidate = undefined;
+      if (error instanceof RecoveryStateConflict) {
+        this.output.appendLine("[auto-resume] recovery state changed or writer busy; retrying from the current persisted revision next poll");
+        return;
+      }
       this.output.appendLine(`[auto-resume] tick failed: ${(error as Error).message}`);
       this.client?.dispose();
       this.client = undefined;
@@ -1468,9 +1528,11 @@ export class AutoResumeController implements vscode.Disposable {
 
     const now = Date.now();
     const candidate = this.availabilityCandidate;
+    const evidence = this.sharedState ? JSON.stringify([armed.interruptedTurnId, armed.windowScoped,
+      armed.recoveryPlan?.fingerprint, armed.recoveryPlan?.action, armed.recoveryPlan?.approval, armed.replayAttempts]) : undefined;
     if (!candidate || candidate.threadId !== armed.threadId || candidate.armedAtMs !== armed.armedAtMs ||
-        now - candidate.observedAtMs > AVAILABILITY_CONFIRMATION_TIMEOUT_MS) {
-      this.availabilityCandidate = { threadId: armed.threadId, armedAtMs: armed.armedAtMs, observedAtMs: now };
+        candidate.evidence !== evidence || now - candidate.observedAtMs > AVAILABILITY_CONFIRMATION_TIMEOUT_MS) {
+      this.availabilityCandidate = { threadId: armed.threadId, armedAtMs: armed.armedAtMs, observedAtMs: now, evidence };
       this.output.appendLine(`[auto-resume] ${now < armed.resetAtMs ? "early availability detected" : "availability detected"}; confirming with an independent read in 10s`);
       return;
     }
@@ -1482,6 +1544,9 @@ export class AutoResumeController implements vscode.Disposable {
   }
 
   private async tryAutomaticResume(armed: ArmedResume): Promise<void> {
+    if (this.sharedState && !this.stateOperation.getStore()) {
+      return this.runStateOperation(() => this.tryAutomaticResume(armed));
+    }
     const current = this.armed();
     if (!this.canMonitor() || !current || current.dispatchPending || current.resumeTurnId ||
         current.threadId !== armed.threadId || current.armedAtMs !== armed.armedAtMs) return;
@@ -1554,6 +1619,7 @@ export class AutoResumeController implements vscode.Disposable {
     let sent: boolean;
     try {
       sent = await this.sendThroughOfficialUi(armed.threadId, prompt, "auto-resume", async () => {
+        try {
         // Owner discovery and editor mounting are asynchronous. The user may
         // disable Auto Resume or manually continue the exact conversation while
         // we are finding the official writer. Recheck immediately before IPC
@@ -1598,6 +1664,10 @@ export class AutoResumeController implements vscode.Disposable {
             !latest || latest.id !== before.id ||
             (latest.status !== "failed" && latest.status !== "interrupted")) {
           throw new WorkContinuationPreflightCancelled("work conversation changed during owner discovery");
+        }
+        } catch (error) {
+          if (error instanceof WorkContinuationPreflightCancelled) throw error;
+          throw new WorkContinuationPreflightCancelled("recovery state could not be verified before delivery");
         }
       }, uiOverrides);
     } catch (error) {
@@ -2294,6 +2364,10 @@ export class AutoResumeController implements vscode.Disposable {
   }
 
   private renderStatus(): void {
+    if (this.sharedState && this.stateOperation.getStore()) {
+      this.stateOperation.exit(() => this.renderStatus());
+      return;
+    }
     this.statusBar.command = "codexAutoResume.status";
     if (!this.enabled()) {
       this.statusBar.text = "$(circle-slash) Codex Resume: Off";
@@ -2301,10 +2375,12 @@ export class AutoResumeController implements vscode.Disposable {
       return;
     }
     let armed: ArmedResume | undefined;
+    let pending: PendingQuotaInterruption | undefined;
     let queued: number;
     try {
       const state = this.recoveryState();
       armed = state.armed;
+      pending = state.pending;
       queued = state.backlog.length;
     } catch {
       // Damaged state must not crash extension activation or be silently
@@ -2314,7 +2390,6 @@ export class AutoResumeController implements vscode.Disposable {
       return;
     }
     if (!armed) {
-      const pending = this.pendingQuotaCandidate();
       if (pending) {
         this.statusBar.text = "$(sync) Codex Resume: Quota Check";
         this.statusBar.tooltip = `Interrupted turn ${pending.turnId} is waiting for account quota confirmation`;
@@ -2329,12 +2404,14 @@ export class AutoResumeController implements vscode.Disposable {
       this.statusBar.tooltip = `Continuation ${armed.resumeTurnId ?? "dispatch pending"} is being verified; no duplicate continuation will be sent`;
       return;
     }
-    if (this.inputRecoveryEnabled() && !armed.recoveryPlan) {
+    const inputAware = Boolean(armed.recoveryPlan) ||
+      vscode.workspace.getConfiguration("codexAutoResume").get<boolean>("inputRecovery.enabled", true);
+    if (inputAware && !armed.recoveryPlan) {
       this.statusBar.text = "$(sync) Codex Resume: Classifying";
       this.statusBar.tooltip = "Quota-failed turn saved; examining complete input history. No recovery action is confirmed yet.";
       return;
     }
-    if (this.inputRecoveryEnabled() && armed.recoveryPlan?.action === "needs_review") {
+    if (inputAware && armed.recoveryPlan?.action === "needs_review") {
       const blocked = armed.recoveryPlan.reason.startsWith("attachment_");
       this.statusBar.text = queued ? `$(warning) Codex Resume: Review (+${queued})` : blocked ? "$(warning) Codex Resume: TXT Blocked" : "$(warning) Codex Resume: Review Input";
       this.statusBar.tooltip = blocked

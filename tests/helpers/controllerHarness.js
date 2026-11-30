@@ -126,6 +126,7 @@ function createControllerHarness(options = {}) {
     workspaceState: options.workspaceState ?? createMemoryMemento(options.workspaceValues),
     globalState: options.globalState ?? createMemoryMemento(options.globalValues),
     globalStorageUri: vscode.Uri.file(options.globalStoragePath ?? "/unused-test-storage"),
+    ...(options.workspaceStoragePath ? { storageUri: vscode.Uri.file(options.workspaceStoragePath) } : {}),
     subscriptions: [],
   };
   const logs = [];
