@@ -100,3 +100,15 @@ The new VS Code command **Codex Auto Resume: Inspect Exact Thread (Read-Only)** 
 The report contains only hashed IDs, short allowlisted status/error categories, host identity, whether this window has a matching editor tab, and an account-quota summary. It is created as an unsaved editor document; it does not write \`workspaceState\`, choose a recovery action, dispatch an IPC message, or assume a placeholder is a recoverable failed turn. **An exact UUID provided by the user is a diagnostic locator, not automatic permission to restore a message.**
 
 Native Remote SSH acceptance: paste the target \`conversationId\` and \`turnId\` from the same Codex Output line. If the exact Turn is missing, check whether the original prompt is visibly preserved in the Codex composer; do not create an inferred continuation from the screenshot or from the quota banner. If the Turn has a structured quota failure, investigate why normal window-scoped discovery did not register the target, preserving ownership and duplicate-send protections.
+
+## Window-ownership hardening
+
+An initially selected editor-backed recovery and an exact pending interruption
+carry a durable `windowScoped` flag, including when no reset timestamp is
+known. Promoting or manually selecting a backlog entry also sets this flag,
+even if the backlog subsequently becomes empty. Before input preparation,
+quota confirmation, and the final official-owner IPC preflight (including
+after asynchronous input verification), a scoped record must still have its
+exact editor tab in the current window. Closing or moving the tab preserves
+the record without sending or applying stale Review choices. This does not
+provide an authoritative window identity for sidebar-only sessions.

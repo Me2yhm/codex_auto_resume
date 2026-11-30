@@ -262,6 +262,73 @@ test("an open editor in this window is selected even when a foreign conversation
   });
   await h.tick();
   assert.equal(h.context.workspaceState.get(ARMED_KEY)?.threadId, B);
+  assert.equal(h.context.workspaceState.get(ARMED_KEY).windowScoped, true);
   assert.equal(h.context.workspaceState.get(RECOVERY_BACKLOG_KEY), undefined);
   assert.equal(h.sends.length, 0);
+});
+
+test("promotion of the last legacy backlog entry preserves window scope after its tab closes", async t => {
+  t.mock.method(Date, "now", () => NOW);
+  const state = createMemoryMemento({ [RECOVERY_BACKLOG_KEY]: [recovery(B)] });
+  const h = harness(t, { workspaceState: state, windowTabs: [B] });
+  await h.tick();
+  assert.equal(state.get(RECOVERY_BACKLOG_KEY), undefined);
+  assert.equal(state.get(ARMED_KEY).windowScoped, true);
+  attachWindowTabs(h, []);
+  h.setRequestHandler((method) => {
+    if (method === "account/rateLimits/read") return rateLimits(true);
+    throw new Error("Closed scoped thread must not read or dispatch");
+  });
+  await h.tick();
+  await h.tick();
+  assert.equal(h.sends.length, 0);
+  assert.equal(state.get(ARMED_KEY).threadId, B);
+  assert.equal(await h.controller.selectRecoveryForReview(), false);
+});
+
+test("a scoped active conversation moved during the final RPC cannot reach startTurn", async t => {
+  t.mock.method(Date, "now", () => NOW);
+  const h = harness(t, {
+    active: recovery(A, { windowScoped: true }),
+    windowTabs: [A],
+  });
+  let reads = 0;
+  let startCalls = 0;
+  h.controller.latestTurn = async () => {
+    if (++reads === 2) attachWindowTabs(h, []);
+    return failedTurn(A);
+  };
+  h.controller.sendThroughOfficialUi = async (_threadId, _prompt, _prefix, beforeStart) => {
+    await beforeStart();
+    startCalls++;
+    return true;
+  };
+  await h.controller.ensureClient();
+  await h.controller.tryAutomaticResume(h.context.workspaceState.get(ARMED_KEY));
+  assert.equal(reads, 2);
+  assert.equal(startCalls, 0);
+  assert.equal(h.context.workspaceState.get(ARMED_KEY).dispatchPending, undefined);
+  assert.equal(h.context.workspaceState.get(ARMED_KEY).windowScoped, true);
+  assert.ok(h.logs.some(line => line.includes("moved or closed during final input verification")));
+});
+
+test("a newly discovered editor-backed pending interruption retains scope without a reset timestamp", async t => {
+  t.mock.method(Date, "now", () => NOW);
+  const h = harness(t, { workspaceState: createMemoryMemento(), windowTabs: [B] });
+  h.setRequestHandler((method, params) => {
+    if (method === "account/rateLimits/read") return { ordinaryUsageAllowed: false,
+      rateLimits: { primary: null, secondary: null, rateLimitReachedType: "workspace_member_credits_depleted" } };
+    if (method === "thread/list") return { data: [{ id: B, cwd: "/workspace", preview: "task",
+      updatedAt: NOW / 1000, recencyAt: null, source: "vscode", status: { type: "inactive" } }], nextCursor: null };
+    if (method === "thread/turns/list") return { data: [failedTurn(params.threadId)], nextCursor: null };
+    throw new Error("Unexpected " + method);
+  });
+  await h.tick();
+  const candidate = h.context.workspaceState.get("codexAutoResume.pendingQuotaCandidate");
+  assert.equal(candidate?.threadId, B);
+  assert.equal(candidate?.windowScoped, true);
+  attachWindowTabs(h, []);
+  await h.tick();
+  assert.equal(h.context.workspaceState.get(ARMED_KEY), undefined);
+  assert.equal(h.context.workspaceState.get("codexAutoResume.pendingQuotaCandidate")?.windowScoped, true);
 });
