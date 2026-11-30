@@ -635,12 +635,18 @@ export class AutoResumeController implements vscode.Disposable {
       else await this.tick();
       return;
     }
+    if (this.sharedState && (this.armed() || this.pendingQuotaCandidate() || this.backlog().length)) {
+      // Resume Now must not bypass a shared queue, pending interruption or fence.
+      await this.tick();
+      return;
+    }
     await this.ensureClient();
     const thread = await this.findMostRecentThread();
     if (!thread) throw new Error("No recent VS Code Codex thread found for the current workspace.");
     const prompt = this.resumePrompt();
     const before = await this.latestTurn(thread.id);
-    const success = await this.sendThroughOfficialUi(thread.id, prompt, "resume-now");
+    const success = await this.sendThroughOfficialUi(thread.id, prompt, "resume-now",
+      this.sharedState ? async () => { this.recoveryState(); } : undefined);
     if (!success) {
       void vscode.window.showWarningMessage(
         "Codex Auto Resume could not find an active UI owner for this thread. Open that exact Codex conversation and try Resume Now again.",
@@ -920,6 +926,15 @@ export class AutoResumeController implements vscode.Disposable {
     };
     if (!this.hasRecoveryWindowEvidence(current)) return undefined;
     const previous = current.recoveryPlan;
+    if (this.sharedState && previous && !changedSource &&
+        sameRecoveryState(
+          { schemaVersion: 1, armed: current, backlog: [] },
+          { schemaVersion: 1, armed: { ...next, recoveryPlan: { ...plan, observedAtMs: previous.observedAtMs } }, backlog: [] },
+        )) {
+      // observedAtMs is diagnostic only. Avoid invalidating other windows
+      // or rewriting shared files on every identical poll.
+      return current;
+    }
     if (changedSource || previous?.fingerprint !== plan.fingerprint || previous.action !== plan.action) {
       this.availabilityCandidate = undefined;
     }
@@ -1598,15 +1613,16 @@ export class AutoResumeController implements vscode.Disposable {
     // windows adopt this exact attempt, even after its owner crashes.
     try {
       await this.saveArmed(pending);
+      // Revision conflict before the first transport call is known-unsent.
+      if (!this.canMonitor() || this.armed()?.dispatchPending?.hostClaimToken !== claim.record.token) {
+        if (claim.status === "claimed") await claim.releaseUnsent();
+        return;
+      }
+      this.renderStatus();
     } catch (error) {
       if (claim.status === "claimed") await claim.releaseUnsent();
       throw error;
     }
-    if (!this.canMonitor() || !this.armed()?.dispatchPending) {
-      if (claim.status === "claimed") await claim.releaseUnsent();
-      return;
-    }
-    this.renderStatus();
     if (claim.status === "existing") {
       this.output.appendLine(`[auto-resume] adopting the same-host pending continuation for ${armed.threadId}; no duplicate will be sent`);
       return;

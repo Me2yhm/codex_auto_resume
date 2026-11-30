@@ -178,3 +178,17 @@ is held across RPC, IPC or human dialogs. Native Windows/Remote SSH
 extension-host storageUri equivalence, local-filesystem rename behavior,
 and crash/restart acceptance are still required. This is process-crash
 protection, not a claim of power-loss durability on every filesystem.
+
+### Release fencing and contention
+
+Normal release uses the same retirement destination as dead-owner retirement
+and only compacts it after publishing a per-process monotonic release
+watermark. A delayed contender checks that watermark after proving the old
+PID dead, preventing it from retiring a successor when the old owner
+released and then exited. No user input is stored in those lock metadata
+files. Actual dead-owner retirement fences remain intact.
+
+Identical recovery classifications do not rewrite the shared snapshot just
+to refresh a diagnostic observation timestamp. A shared queue takes
+precedence over the legacy direct Resume Now path. Conflicts before the
+first IPC request release only the definitively unsent host dispatch claim.

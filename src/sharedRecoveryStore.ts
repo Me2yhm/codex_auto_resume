@@ -14,7 +14,11 @@ export interface SharedRecoverySnapshot {
   state: RecoveryState;
   persisted: boolean;
 }
-interface LockOwner { pid: number; token: string }
+// Session and sequence compact ordinary release fences into one
+// monotonic watermark per process/workspace; the token is per acquisition.
+const WRITER_SESSION = randomUUID();
+let writerSequence = 0;
+interface LockOwner { pid: number; token: string; session: string; sequence: number }
 
 function code(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException)?.code;
@@ -156,8 +160,45 @@ export class SharedRecoveryStore {
       throw error;
     }
     if (!owner || !Number.isInteger(owner.pid) || owner.pid <= 0 ||
-        typeof owner.token !== "string" || !UUID.test(owner.token)) throw new Error("Invalid recovery writer owner");
+        typeof owner.token !== "string" || !UUID.test(owner.token) ||
+        typeof owner.session !== "string" || !UUID.test(owner.session) ||
+        !Number.isSafeInteger(owner.sequence) || owner.sequence <= 0) throw new Error("Invalid recovery writer owner");
     return owner;
+  }
+
+  private releaseWatermark(session: string): number {
+    const filename = path.join(this.directory, "released-" + session + ".json");
+    const stat = entry(filename);
+    if (!stat) return 0;
+    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("Invalid recovery release watermark");
+    const row = JSON.parse(fs.readFileSync(filename, "utf8"));
+    if (!row || row.session !== session || !Number.isSafeInteger(row.sequence) || row.sequence <= 0) {
+      throw new Error("Invalid recovery release watermark");
+    }
+    return row.sequence;
+  }
+
+  /** Normal release and dead-owner retirement share the same destination.
+   * Compact only after a durable release watermark is published. A contender
+   * checks that watermark AFTER proving the old PID dead. If the owner died
+   * mid-compaction, the nonempty destination still fences delayed contenders. */
+  private releaseWriter(owner: LockOwner): void {
+    if (this.readOwner().token !== owner.token) throw new Error("Recovery writer ownership changed");
+    const retired = path.join(this.directory, "retired-" + owner.token);
+    fs.renameSync(this.lockDir, retired);
+    const filename = path.join(this.directory, "released-" + owner.session + ".json");
+    const temporary = path.join(this.directory, ".released-" + owner.token + ".tmp");
+    try {
+      const sequence = Math.max(this.releaseWatermark(owner.session), owner.sequence);
+      writeNewFile(temporary, JSON.stringify({ session: owner.session, sequence }));
+      fs.renameSync(temporary, filename);
+      fs.rmSync(retired, { recursive: true, force: true });
+    } catch {
+      // Optional compaction failed. The retirement fence or published
+      // watermark still protects the already-committed state transaction.
+    } finally {
+      try { fs.rmSync(temporary, { force: true }); } catch { /* metadata-only staging file */ }
+    }
   }
 
   private withWriter<T>(operation: () => T): T {
@@ -165,18 +206,22 @@ export class SharedRecoveryStore {
     const root = entry(this.directory);
     if (!root?.isDirectory() || root.isSymbolicLink()) throw new Error("Invalid recovery store directory");
     const token = randomUUID();
+    const owner: LockOwner = { pid: process.pid, token, session: WRITER_SESSION, sequence: ++writerSequence };
+    if (!Number.isSafeInteger(owner.sequence)) throw new Error("Recovery writer sequence exhausted");
     const candidate = path.join(this.directory, "claim-" + token);
     fs.mkdirSync(candidate, { mode: 0o700 });
     let acquired = false;
     try {
-      writeNewFile(path.join(candidate, "owner.json"), JSON.stringify({ pid: process.pid, token }));
+      writeNewFile(path.join(candidate, "owner.json"), JSON.stringify(owner));
       for (let attempt = 0; attempt < 3; attempt++) {
         if (entry(this.lockDir)) {
           const owner = this.readOwner();
           if (alive(owner.pid)) throw new RecoveryStateConflict("Another recovery writer owns the workspace");
-          // All contenders for a dead owner use the same nonempty retirement
-          // destination. It must never be deleted: a delayed contender cannot
-          // rename a successor lock over the already-retired directory.
+          // The dead owner could have released normally before exiting.
+          if (this.releaseWatermark(owner.session) >= owner.sequence) {
+            throw new RecoveryStateConflict("Recovery writer already released");
+          }
+          // Never compact a dead-owner retirement destination.
           const retired = path.join(this.directory, "retired-" + owner.token);
           if (entry(retired)) throw new RecoveryStateConflict("Recovery writer retirement changed");
           try { fs.renameSync(this.lockDir, retired); }
@@ -211,14 +256,8 @@ export class SharedRecoveryStore {
       }
       return operation();
     } finally {
-      if (acquired) {
-        if (this.readOwner().token !== token) throw new Error("Recovery writer ownership changed");
-        const released = path.join(this.directory, "released-" + token);
-        // Never recursively delete the canonical lock path: another writer
-        // may acquire it as soon as it disappears.
-        fs.renameSync(this.lockDir, released);
-        fs.rmSync(released, { recursive: true, force: true });
-      } else { fs.rmSync(candidate, { recursive: true, force: true }); }
+      if (acquired) this.releaseWriter(owner);
+      else fs.rmSync(candidate, { recursive: true, force: true });
     }
   }
 }

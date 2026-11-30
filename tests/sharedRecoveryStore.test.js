@@ -3,7 +3,8 @@ const test = require("node:test");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const os = require("node:os");
-const { spawnSync } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
+const fsSync = require("node:fs");
 const { SharedRecoveryStore, RecoveryStateConflict } = require("../dist/sharedRecoveryStore");
 const { createMemoryMemento, createControllerHarness } = require("./helpers/controllerHarness");
 const { LEGACY_ARMED_KEY, RECOVERY_STATE_KEY } = require("../dist/recoveryState");
@@ -58,10 +59,11 @@ test("a live writer is never evicted and dead writer is safely retired", async t
   const lock = path.join(dir, "writer.lock");
   const token = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
   await fs.mkdir(lock);
-  await fs.writeFile(path.join(lock, "owner.json"), JSON.stringify({ token, pid: process.pid }));
+  const session = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  await fs.writeFile(path.join(lock, "owner.json"), JSON.stringify({ token, session, sequence: 1, pid: process.pid }));
   const base = store.read();
   assert.throws(() => store.commit(base.revision, { ...base.state, backlog: [] }), RecoveryStateConflict);
-  await fs.writeFile(path.join(lock, "owner.json"), JSON.stringify({ token, pid: 2147483647 }));
+  await fs.writeFile(path.join(lock, "owner.json"), JSON.stringify({ token, session, sequence: 1, pid: 2147483647 }));
   const next = store.commit(base.revision, { ...base.state, backlog: [] });
   assert.equal(store.read().revision, next.revision);
   assert.equal(JSON.parse(await fs.readFile(path.join(dir, "retired-" + token, "owner.json"), "utf8")).token, token);
@@ -156,3 +158,109 @@ test("a committed workspace snapshot is not overwritten by a second controller's
   assert.equal(store.read().state.armed.threadId, B);
   assert.equal(first.sends.length + other.sends.length, 0);
 });
+
+test("delayed dead-owner observation after normal release cannot retire a live successor", async t => {
+  const { dir } = await fixture(t);
+  const store = new SharedRecoveryStore(dir, legacy());
+  const first = store.read();
+  const committed = store.commit(first.revision, first.state);
+  const names = await fs.readdir(dir);
+  assert.equal(names.filter(name => /^released-.*\.json$/.test(name)).length, 1);
+  assert.equal(names.filter(name => name.startsWith("retired-")).length, 0);
+  const lock = path.join(dir, "writer.lock");
+  const old = { token: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", session: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+    sequence: 1, pid: 2147483647 };
+  const successor = { token: "ffffffff-ffff-4fff-8fff-ffffffffffff", session: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    sequence: 1, pid: process.pid };
+  await fs.mkdir(lock);
+  await fs.writeFile(path.join(lock, "owner.json"), JSON.stringify(old));
+  const original = process.kill;
+  const mocked = t.mock.method(process, "kill", (pid, signal) => {
+    if (pid !== old.pid) return original(pid, signal);
+    const retired = path.join(dir, "retired-" + old.token);
+    fsSync.renameSync(lock, retired);
+    fsSync.writeFileSync(path.join(dir, "released-" + old.session + ".json"),
+      JSON.stringify({ session: old.session, sequence: old.sequence }));
+    fsSync.rmSync(retired, { recursive: true });
+    fsSync.mkdirSync(lock);
+    fsSync.writeFileSync(path.join(lock, "owner.json"), JSON.stringify(successor));
+    throw Object.assign(new Error("dead process"), { code: "ESRCH" });
+  });
+  assert.throws(() => store.commit(committed.revision, { ...committed.state, backlog: [] }), RecoveryStateConflict);
+  mocked.mock.restore();
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(lock, "owner.json"), "utf8")), successor);
+  assert.equal(store.read().revision, committed.revision);
+});
+
+test("four independent processes retry revision conflicts without dropping any of 24 queued writes", async t => {
+  const { dir } = await fixture(t);
+  const store = new SharedRecoveryStore(dir, createMemoryMemento());
+  const first = store.read();
+  store.commit(first.revision, first.state);
+  const modulePath = require.resolve("../dist/sharedRecoveryStore");
+  const script = `
+    const { SharedRecoveryStore, RecoveryStateConflict } = require(process.argv[1]);
+    const s = new SharedRecoveryStore(process.argv[2], {get:()=>undefined});
+    const prefix = process.argv[3];
+    (async () => {
+      for (let n=0; n<6; n++) {
+        for (let tries=0;;tries++) {
+          try {
+            const a=s.read();
+            const id=prefix+"-"+n;
+            s.commit(a.revision, {...a.state,backlog:[...a.state.backlog,
+              {threadId:id,cwd:"/workspace",armedAtMs:1000,resetAtMs:2000,reason:"usageLimitExceeded"}]});
+            break;
+          } catch(e) {
+            if (!(e instanceof RecoveryStateConflict) || tries>=200) throw e;
+            await new Promise(r=>setTimeout(r,5));
+          }
+        }
+      }
+    })().catch(e=>{console.error(e);process.exitCode=1});
+  `;
+  const workers = Array.from({length:4}, (_, i) => new Promise((resolve,reject) => {
+    const child = spawn(process.execPath, ["-e",script,modulePath,dir,"worker"+i], {stdio:["ignore","ignore","pipe"]});
+    let errors = "";
+    child.stderr.on("data", data=>{errors+=data});
+    child.on("error",reject);
+    child.on("exit",code=>code===0?resolve():reject(new Error("child exit "+code+": "+errors)));
+  }));
+  await Promise.all(workers);
+  const entries = store.read().state.backlog;
+  assert.equal(entries.length,24);
+  assert.equal(new Set(entries.map(entry=>entry.threadId)).size,24);
+});
+
+for (const mode of ["before-commit","after-commit"]) {
+  test("process crash "+mode+" preserves a complete snapshot and recovers the dead lock", async t => {
+    const { dir } = await fixture(t);
+    const store = new SharedRecoveryStore(dir, legacy());
+    const first = store.read();
+    const initial = store.commit(first.revision, first.state);
+    const modulePath = require.resolve("../dist/sharedRecoveryStore");
+    const script = `
+      const fs=require("node:fs"); const path=require("node:path");
+      const rename=fs.renameSync;
+      fs.renameSync=(source,target)=>{
+        if(process.argv[3]==="before-commit" && path.basename(target)==="state.json")process.exit(73);
+        if(process.argv[3]==="after-commit" && path.basename(source)==="writer.lock")process.exit(73);
+        return rename(source,target);
+      };
+      const {SharedRecoveryStore}=require(process.argv[1]);
+      const s=new SharedRecoveryStore(process.argv[2],{get:()=>undefined});
+      const a=s.read(); s.commit(a.revision,{...a.state,backlog:[]});
+    `;
+    const crashed = spawnSync(process.execPath,["-e",script,modulePath,dir,mode],{encoding:"utf8"});
+    assert.equal(crashed.status,73,crashed.stderr);
+    const observed = store.read();
+    assert.equal(observed.state.armed.threadId,A);
+    assert.equal(observed.state.backlog.length,mode==="before-commit"?1:0);
+    if(mode==="before-commit")assert.equal(observed.revision,initial.revision);
+    const recovered = store.commit(observed.revision,{...observed.state,backlog:[record(C)]});
+    assert.equal(store.read().revision,recovered.revision);
+    assert.deepEqual(store.read().state.backlog.map(item=>item.threadId),[C]);
+    assert.ok(!(await fs.readdir(dir)).includes("writer.lock"));
+    assert.ok(!(await fs.readdir(path.join(dir,"data"))).some(name=>name.endsWith(".tmp")));
+  });
+}
