@@ -62,7 +62,7 @@ function makeHarness(t, { rootAgeMinutes = 379, descendantAgeMinutes = 1, newest
 test("five-root workspace chooses a one-minute-old quota failure in descendant over 379-minute completed exact-cwd thread", async t => {
   const h = makeHarness(t);
   await h.tick();
-  const armed = h.state.get(ARM);
+  const armed = readRecoverySlot(h.state, ARM);
   assert.equal(armed?.threadId, NEW, h.logs.join("\n"));
   assert.equal(armed?.interruptedTurnId, "quota-" + NEW);
   assert.equal(armed?.reason, "usageLimitExceeded");
@@ -77,7 +77,7 @@ test("five-root workspace chooses a one-minute-old quota failure in descendant o
 test("newer exact-root completed conversation remains latest; do not arm an older failed descendant", async t => {
   const h = makeHarness(t, { rootAgeMinutes: 1, descendantAgeMinutes: 379, newestFailed: true });
   await h.tick();
-  assert.equal(h.state.get(ARM), undefined);
+  assert.equal(readRecoverySlot(h.state, ARM), undefined);
   assert.equal(readRecoverySlot(h.state, "codexAutoResume.pendingQuotaCandidate"), undefined);
   assert.equal(h.sends.length, 0);
   assert.ok(h.logs.some(line => line.includes("observed thread=" + OLD) && line.includes("status=completed")));
@@ -86,7 +86,7 @@ test("newer exact-root completed conversation remains latest; do not arm an olde
 test("selection never promotes a stale quota failure outside the configured recent-thread window", async t => {
   const h = makeHarness(t, { rootAgeMinutes: 9000, descendantAgeMinutes: 9001 });
   await h.tick();
-  assert.equal(h.state.get(ARM), undefined);
+  assert.equal(readRecoverySlot(h.state, ARM), undefined);
   assert.equal(readRecoverySlot(h.state, "codexAutoResume.pendingQuotaCandidate"), undefined);
   assert.equal(h.sends.length, 0);
 });

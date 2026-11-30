@@ -1284,7 +1284,7 @@ export class AutoResumeController implements vscode.Disposable {
             rateRead.ok,
           );
           if (resolution === "armed") return;
-          if (resolution === "pending" && (pending.reason || !this.hasRecoveryWindowEvidence(pending))) {
+          if (resolution === "pending" && (this.pendingQuotaCandidate()?.reason || !this.hasRecoveryWindowEvidence(pending))) {
             if (this.canMonitor()) await this.collectWindowRecoveries(limits);
             return;
           }
@@ -2074,6 +2074,9 @@ export class AutoResumeController implements vscode.Disposable {
     const initialTabs = this.windowConversationIds();
     const thread = await this.findMostRecentThread();
     if (!thread) return undefined;
+    // A queued conversation remains authoritative even when all entries
+    // need Review. Do not create a second Armed or Pending copy of it.
+    if (this.backlog().some(item => item.threadId.toLowerCase() === thread.id.toLowerCase())) return undefined;
     // Existing single-target monitoring remains compatible with official
     // sidebar-only Codex sessions (which may not expose any custom editor tab).
     // When THIS window does have Codex editor tabs, never select a different

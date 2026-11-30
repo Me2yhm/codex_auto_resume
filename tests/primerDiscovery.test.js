@@ -172,7 +172,7 @@ for (const phase of ["armed", "dispatch-pending", "verifying", "pending"]) {
       workspaceValues: { [key]: record },
     });
     await h.tick();
-    assert.equal(h.context.workspaceState.get(key), undefined);
+    assert.equal(readRecoverySlot(h.context.workspaceState, key), undefined);
     assert.equal(h.sends.length, 0);
     assert.equal(h.requests.some((request) => request.method === "thread/turns/list"), false);
   });

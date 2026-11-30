@@ -461,3 +461,15 @@ test("review rejects a stale selection if recovery changed while picker was open
   assert.ok(readRecoveryState(storage).armed.dispatchPending);
   assert.deepEqual(readRecoveryState(storage).backlog.map(item => item.threadId), [B]);
 });
+
+test("a review-only backlog does not rediscover its conversation into the active slot", async t => {
+  t.mock.method(Date, "now", () => NOW);
+  const state = createMemoryMemento({ [RECOVERY_BACKLOG_KEY]: [recovery(B, { recoveryPlan: plan("needs_review") })] });
+  const h = harness(t, { workspaceState: state, windowTabs: [B] });
+  await h.tick();
+  assert.equal(readRecoveryState(state).armed, undefined);
+  assert.deepEqual(readRecoveryState(state).backlog.map(entry => entry.threadId), [B]);
+  assert.equal(readRecoveryState(state).pending, undefined);
+  assert.ok(!h.logs.some(line => line.includes("tick failed")));
+  assert.equal(h.sends.length, 0);
+});

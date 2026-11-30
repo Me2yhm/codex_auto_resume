@@ -63,7 +63,7 @@ test("Remote SSH current-window thread is not hidden by newer unrelated workspac
   t.mock.method(Date, "now", () => NOW);
   const h = createRemoteHarness(t, { sourceFilteredHasTarget: true });
   await h.tick();
-  assert.equal(h.state.get(ARMED)?.threadId, TARGET, h.logs.join("\n"));
+  assert.equal(readRecoverySlot(h.state, ARMED)?.threadId, TARGET, h.logs.join("\n"));
   assert.equal(h.sends.length, 0);
   assert.equal(readRecoverySlot(h.state, "codexAutoResume.pendingQuotaCandidate"), undefined);
 });
@@ -72,7 +72,7 @@ test("Remote SSH custom editor can identify a quota-failed thread even when sour
   t.mock.method(Date, "now", () => NOW);
   const h = createRemoteHarness(t, { sourceFilteredHasTarget: false });
   await h.tick();
-  assert.equal(h.state.get(ARMED)?.threadId, TARGET, h.logs.join("\n"));
+  assert.equal(readRecoverySlot(h.state, ARMED)?.threadId, TARGET, h.logs.join("\n"));
   assert.ok(h.requests.some(r => r.method === "thread/list" && !r.params.sourceKinds));
   assert.equal(h.sends.length, 0);
 });
@@ -81,7 +81,7 @@ test("a remote conversation without window ownership evidence is not adopted fro
   t.mock.method(Date, "now", () => NOW);
   const h = createRemoteHarness(t, { sourceFilteredHasTarget: false, visible: false });
   await h.tick();
-  assert.equal(h.state.get(ARMED), undefined);
+  assert.equal(readRecoverySlot(h.state, ARMED), undefined);
   assert.equal(readRecoverySlot(h.state, "codexAutoResume.recoveryBacklog.v1"), undefined);
   assert.equal(h.sends.length, 0);
   assert.equal(h.requests.filter(r => r.method === "thread/list" && !r.params.sourceKinds).length, 0);
@@ -132,7 +132,7 @@ test("diagnostics flag missing reset timestamp without pretending monitoring has
   const report = JSON.parse(h.previews.at(-1).content);
   assert.equal(report.quota.hasFutureResetTime, false);
   assert.ok(report.interpretation.some(x => x.includes("without a future reset")));
-  assert.equal(h.state.get(ARMED), undefined);
+  assert.equal(readRecoverySlot(h.state, ARMED), undefined);
   assert.equal(h.sends.length, 0);
 });
 
@@ -150,7 +150,7 @@ test("read-only monitoring explains pre-turn quota rejection without synthesizin
   const report = JSON.parse(h.previews.at(-1).content);
   assert.equal(report.quota.status, "blocked");
   assert.ok(report.interpretation.some(x => x.includes("before a Codex turn was persisted")));
-  assert.equal(h.state.get(ARMED), undefined);
+  assert.equal(readRecoverySlot(h.state, ARMED), undefined);
   assert.equal(h.sends.length, 0);
 });
 
@@ -211,7 +211,7 @@ test("targeted diagnostic never arms a placeholder Turn that the App Server cann
   assert.equal(report.exactTurn.found, false);
   assert.equal(report.newestTurn.status, "completed");
   assert.ok(report.interpretation.some(x => x.includes("not found")));
-  assert.equal(h.state.get(ARMED), undefined);
+  assert.equal(readRecoverySlot(h.state, ARMED), undefined);
   assert.equal(h.state.updates.length, 0);
   assert.equal(h.sends.length, 0);
 });
