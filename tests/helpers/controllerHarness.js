@@ -51,6 +51,7 @@ function createVscodeMock(options = {}) {
     configuration,
     statusBars,
     env: { remoteName: options.remoteName ?? undefined },
+    extensions: { getExtension: () => undefined },
     TabInputCustom,
     messages,
     executedCommands: commands,

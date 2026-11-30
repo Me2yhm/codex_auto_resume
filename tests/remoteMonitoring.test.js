@@ -273,7 +273,7 @@ function ownerDiagnosticHarness(t, probe, visibleIds=[TARGET]) {
     "./codexUiIpc":{OWNER_PROBE_MAX_TARGETS:6,probeCodexUiOwners:probe}
   }});
   const previews=[];
-  h.vscode.extensions={getExtension:()=>({packageJSON:{version:"fixture"}})};
+  h.vscode.extensions.getExtension=()=>({packageJSON:{version:"fixture"}});
   h.vscode.window.tabGroups={all:[{tabs:visibleIds.map(id=>({input:new h.vscode.TabInputCustom(id)}))}]};
   h.vscode.workspace.openTextDocument=async doc=>{previews.push(doc);return doc};
   h.vscode.window.showTextDocument=async()=>{};

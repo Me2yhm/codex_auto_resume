@@ -274,3 +274,11 @@ stable hashed IDs for same-host comparison and snapshots the current
 editor set before and after lookup. Neither an owner nor an unchanged
 editor set establishes an authoritative sidebar-to-window mapping.
 Repeat the same exact ID after switching/closing/moving the UI.
+
+The local IPC integration suite uses a private synthetic server on an
+OS-native Windows named pipe or Unix domain socket, never the live Codex
+socket. It verifies repeated observations and owner changes, declines
+incoming ownership requests, checks malformed/self owner responses, and
+asserts the exact two-method allowlist. These tests do not demonstrate
+the official live owner-to-window relationship. A closed read-only
+diagnostic connection cannot reconnect within the same probe.

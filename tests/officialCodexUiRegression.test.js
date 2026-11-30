@@ -85,7 +85,7 @@ async function transport(t, options = {}) {
         connectionPaths.push(socketPath);
         const socket = new FakeSocket();
         sockets.push(socket);
-        queueMicrotask(() => socket.emit("connect"));
+        if (!options.skipConnect) queueMicrotask(() => socket.emit("connect"));
         return socket;
       },
     },
@@ -343,5 +343,25 @@ test("read-only IPC connection rejects startTurn before any request or connectio
   await assert.rejects(client.startTurn(OWNER_PROBE_A,PROMPT,VERSIONS),/read-only/);
   assert.equal(h.sockets.length,0);
   assert.equal(h.frames.length,0);
+  client.dispose();
+});
+
+test("read-only owner probe bounds connection establishment and closes the socket", async t=>{
+  const h=await transport(t,{skipConnect:true});
+  const result=await finishWithFakeTime(t,h.ipc.probeCodexUiOwners([OWNER_PROBE_A]));
+  assert.equal(result.status,"transport_unavailable");
+  assert.deepEqual(result.rows,[{status:"not_queried"}]);
+  assert.equal(h.frames.length,0);
+  assert.equal(h.sockets[0].destroyed,true);
+});
+
+test("read-only owner probe does not reconnect a closed diagnostic connection",async t=>{
+  const h=await transport(t);
+  const client=new h.ipc.CodexUiIpcClient(h.output,"/mock/probe",true);
+  await client.connect();
+  h.sockets[0].destroy();
+  await assert.rejects(client.discoverOwner(OWNER_PROBE_A,VERSIONS.ownerDiscovery),/already closed/);
+  assert.equal(h.sockets.length,1);
+  assert.deepEqual(h.frames.map(frame=>frame.method),["initialize"]);
   client.dispose();
 });

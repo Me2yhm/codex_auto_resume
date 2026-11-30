@@ -103,6 +103,7 @@ export class CodexUiIpcClient implements vscode.Disposable {
   private socket?: net.Socket;
   private buffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);
   private clientId = INITIALIZING_CLIENT_ID;
+  private readOnlyConnectAttempted = false;
   private readonly pending = new Map<string, PendingRequest>();
 
   constructor(
@@ -113,6 +114,10 @@ export class CodexUiIpcClient implements vscode.Disposable {
 
   async connect(): Promise<void> {
     if (this.socket && !this.socket.destroyed) return;
+    if (this.readOnly && this.readOnlyConnectAttempted) {
+      throw new Error("Read-only Codex UI IPC connection was already closed.");
+    }
+    if (this.readOnly) this.readOnlyConnectAttempted = true;
 
     this.output.appendLine(`[ui-ipc] connecting to ${this.socketPath}`);
     const socket = net.createConnection(this.socketPath);
