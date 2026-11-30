@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const assert = require("node:assert/strict");
 const readline = require("node:readline");
+const crypto = require("node:crypto");
 const { createProbeWebSocket } = require("./probe-websocket.cjs");
 const { childProcess, stop } = require("./probe-shared-app-server.cjs");
 
@@ -88,17 +89,21 @@ async function main() {
       if (typeof msg.method !== "string") { finish(true); return; }
       if (msg.params?.threadId && msg.params.threadId !== cfg.fixtureId) { finish(true); return; }
       if (msg.method === "turn/completed") record({ kind: "completion", exact: msg.params?.threadId === cfg.fixtureId,
-        status: msg.params?.turn?.status === "completed" ? "completed" : "other" });
+        status: msg.params?.turn?.status === "completed" ? "completed" : "other",
+        turnFingerprint: typeof msg.params?.turn?.id === "string" ?
+          crypto.createHash("sha256").update(msg.params.turn.id).digest("hex").slice(0,24) : null });
       write(msg);
     },
   });
   socket.ready.catch(() => {});
   proc.done.then(() => finish(true));
-  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-  rl.pause();
+  // Leave stdin untouched until upgrade; constructing readline earlier
+  // and pausing it could consume a line before our handler is registered.
+  let rl;
   try {
     await socket.ready;
     record({ kind: "connected" });
+    rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
     rl.on("line", line => {
       try {
         if (line.length > 4 * 1024 * 1024) throw Error("Oversized IDE request");
@@ -122,7 +127,7 @@ async function main() {
     rl.resume();
     await done;
   } finally {
-    rl.close();
+    rl?.close();
     process.stdin.pause();
     socket.dispose();
     await stop(proc);

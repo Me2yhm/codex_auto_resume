@@ -84,8 +84,9 @@ async function run(code,official){
     const observed=await until(()=>read(path.join(root,"ide-ready.json"))||read(path.join(root,"ide-driver-report.json"))||(ide.exited?{stage:"ide_exited"}:undefined),65000);
     report.driver=observed;
     report.stage="external_turn_gate";
-    if(observed?.checks?.exactEditor&&observed?.checks?.exactResponse){
+    if(observed?.checks?.officialActivated&&observed?.checks?.initialized&&observed?.checks?.exactEditor&&observed?.checks?.exactResponse){
       const second=(await a.request("turn/start",{threadId:id,input:FIXTURE_INPUT})).turn.id;
+      json(path.join(root,"expected-external-turn.json"),{turnFingerprint:crypto.createHash("sha256").update(second).digest("hex").slice(0,24)});
       await a.waitCompleted(second);
       const history=await a.request("thread/read",{threadId:id,includeTurns:true});
       report.checks.sameTwoTurnHistory=history.thread?.id===id&&history.thread.turns.map(t=>t.id).join(",")===[first,second].join(",")&&history.thread.turns.every(t=>t.status==="completed");

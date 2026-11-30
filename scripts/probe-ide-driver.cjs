@@ -50,20 +50,27 @@ exports.run=async function(){
     result.stage="activate";
     await official.activate();
     result.checks.officialActivated=official.isActive;
-    result.stage="initialize";
-    result.checks.initialized=await waitFor(()=>journal().some(row=>row.kind==="response" && row.method==="initialize" && row.ok));
-    assert(result.checks.initialized,"Official IDE initialize not observed");
+    // Activation starts the CLI, but the webview may initialize it lazily.
+    // Mount only the known synthetic thread before waiting for initialize.
     result.stage="open_exact_editor";
     const route=vscode.Uri.file("/local/"+cfg.fixtureId).with({scheme:"openai-codex",authority:"route"});
     await vscode.commands.executeCommand("vscode.openWith",route,"chatgpt.conversationEditor");
     result.checks.exactEditor=await waitFor(()=>exactEditor(cfg.fixtureId),8000);
+    result.stage="initialize";
+    result.checks.initialized=await waitFor(()=>journal().some(row=>row.kind==="response" && row.method==="initialize" && row.ok),20000);
+    assert(result.checks.initialized,"Official IDE initialize not observed");
     result.stage="observe_exact_request";
     result.checks.exactResponse=await waitFor(()=>journal().some(row=>row.kind==="response" &&
       ["thread/resume","thread/read","thread/turns/list","thread/subscribe"].includes(row.method) && row.exact && row.ok),20000);
     fs.writeFileSync(path.join(root,"ide-ready.json"),JSON.stringify(result));
     if(!result.checks.exactEditor || !result.checks.exactResponse)throw Error("Exact editor subscription not established");
     result.stage="external_turn_event";
-    result.checks.externalCompletionForwarded=await waitFor(()=>journal().some(row=>row.kind==="completion" && row.exact && row.status==="completed"),20000);
+    result.checks.externalCompletionForwarded=await waitFor(()=>{
+      let expected;
+      try {expected=JSON.parse(fs.readFileSync(path.join(root,"expected-external-turn.json"),"utf8"));}catch{return false;}
+      return typeof expected.turnFingerprint==="string" && journal().some(row=>row.kind==="completion" &&
+        row.exact && row.status==="completed" && row.turnFingerprint===expected.turnFingerprint);
+    },20000);
     result.checks.exactEditorAfter=exactEditor(cfg.fixtureId);
     assert(result.checks.externalCompletionForwarded && result.checks.exactEditorAfter);
     result.stage="complete";
