@@ -322,3 +322,12 @@ creation path is unchanged. This prevents a protocol incompatibility from
 creating false in-flight claims or treating unknown ownership as absence.
 No guessed protocol, direct work writer or generic chat submit fallback
 was added. Live support for the new official version remains a release gate.
+
+The ordinary IPC client also bounds connection establishment, rejects
+malformed success responses, closes an errored socket, and never silently
+reconnects a previously initialized client. If the connection disappears
+after owner discovery and the startTurn boundary is invoked, the result
+remains conservatively ambiguous; it cannot reuse that owner on a new
+connection. No older official package was present in the inspected
+Windows extension installation directory for side-by-side compatibility
+testing; no downgrade was attempted.

@@ -56,7 +56,9 @@ async function transport(t, options = {}) {
         response.result = { clientId: "resume-observer" };
       } else if (frame.method === "thread-owner-discovery") {
         const owner = options.owners ? options.owners[ownerReads++] : OWNER_ID;
-        response = owner
+        response = options.malformedOwner
+          ? { ...response, handledByClientId: options.malformedOwner === "self" ? "resume-observer" : undefined }
+          : owner
           ? { ...response, handledByClientId: owner }
           : { ...response, resultType: "error", error: options.discoveryError ?? "no-client-found" };
       } else {
@@ -396,3 +398,30 @@ for (const method of ["sendTurnThroughOfficialCodexUi","trySendTurnThroughExisti
     assert.equal(h.sockets[0].destroyed,true);
   });
 }
+
+for(const malformedOwner of ["self","missing"]){
+  test("ordinary owner lookup rejects malformed success "+malformedOwner+" rather than returning no-owner",async t=>{
+    const h=await transport(t,{malformedOwner});
+    await assert.rejects(h.official.trySendTurnThroughExistingOfficialOwner(THREAD_ID,PROMPT,h.output,"test"),
+      e=>e instanceof OfficialUiPreSendUnavailable && e.stage==="owner_discovery");
+    assert.deepEqual(h.frames.map(x=>x.method),["initialize","thread-owner-discovery"]);
+    assert.equal(h.sockets[0].destroyed,true);
+  });
+}
+
+test("ordinary UI connection timeout is bounded and known-unsent",async t=>{
+  const h=await transport(t,{skipConnect:true});
+  await assert.rejects(finishWithFakeTime(t,h.official.trySendTurnThroughExistingOfficialOwner(THREAD_ID,PROMPT,h.output,"test")),
+    e=>e instanceof OfficialUiPreSendUnavailable && e.stage==="owner_discovery");
+  assert.equal(h.frames.length,0);
+  assert.equal(h.sockets[0].destroyed,true);
+});
+
+test("a lost IPC connection after owner discovery cannot reconnect and reuse a stale owner",async t=>{
+  const h=await transport(t);
+  await assert.rejects(h.official.trySendTurnThroughExistingOfficialOwner(THREAD_ID,PROMPT,h.output,"test",{},async()=>{
+    h.sockets[0].destroy();
+  }),e=>!(e instanceof OfficialUiPreSendUnavailable) && /already closed/.test(e.message));
+  assert.equal(h.sockets.length,1);
+  assert.deepEqual(h.frames.map(x=>x.method),["initialize","thread-owner-discovery"]);
+});

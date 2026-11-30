@@ -105,7 +105,7 @@ export class CodexUiIpcClient implements vscode.Disposable {
   private socket?: net.Socket;
   private buffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);
   private clientId = INITIALIZING_CLIENT_ID;
-  private readOnlyConnectAttempted = false;
+  private connectAttempted = false;
   private readonly pending = new Map<string, PendingRequest>();
 
   constructor(
@@ -116,10 +116,13 @@ export class CodexUiIpcClient implements vscode.Disposable {
 
   async connect(): Promise<void> {
     if (this.socket && !this.socket.destroyed) return;
-    if (this.readOnly && this.readOnlyConnectAttempted) {
-      throw new Error("Read-only Codex UI IPC connection was already closed.");
+    // An IPC client represents exactly one initialized connection. In
+    // particular, a known owner from a closed connection must never be
+    // reused after implicitly reconnecting on a different router.
+    if (this.connectAttempted) {
+      throw new Error("Codex UI IPC connection was already closed.");
     }
-    if (this.readOnly) this.readOnlyConnectAttempted = true;
+    this.connectAttempted = true;
 
     this.output.appendLine(`[ui-ipc] connecting to ${this.socketPath}`);
     const socket = net.createConnection(this.socketPath);
@@ -141,11 +144,11 @@ export class CodexUiIpcClient implements vscode.Disposable {
         cleanup();
         reject(new Error("Codex UI IPC closed before connection."));
       };
-      const timeout = this.readOnly ? setTimeout(() => {
+      const timeout = setTimeout(() => {
         cleanup();
         socket.destroy();
         reject(new Error("Codex UI IPC connection timed out."));
-      }, DEFAULT_TIMEOUT_MS) : undefined;
+      }, DEFAULT_TIMEOUT_MS);
       const cleanup = (): void => {
         if (timeout) clearTimeout(timeout);
         socket.off("connect", onConnect);
@@ -363,7 +366,7 @@ export class CodexUiIpcClient implements vscode.Disposable {
   private onSocketError(error: Error): void {
     this.output.appendLine(`[ui-ipc] socket error: ${error.message}`);
     this.rejectAll(error);
-    if (this.readOnly && this.socket && !this.socket.destroyed) this.socket.destroy();
+    if (this.socket && !this.socket.destroyed) this.socket.destroy();
   }
 
   private onSocketClose(): void {
