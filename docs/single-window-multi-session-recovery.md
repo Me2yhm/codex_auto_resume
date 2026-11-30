@@ -282,3 +282,17 @@ incoming ownership requests, checks malformed/self owner responses, and
 asserts the exact two-method allowlist. These tests do not demonstrate
 the official live owner-to-window relationship. A closed read-only
 diagnostic connection cannot reconnect within the same probe.
+
+### Installed Windows official bundle compatibility observation (2026-11-30)
+
+The packaged diagnostic command registered and executed in isolated
+VS Code 1.148.0 (Node 24.22.1); with official Codex absent it reported
+official_missing without a socket request. The installed production
+official version 26.1120.50957 has main entry out/extension.js
+(3,425,256 bytes). The prior owner/start-turn method literals and numeric
+version table were not found in that entry. This is a static compatibility
+warning, not a live IPC result or proof that all owner mechanisms have
+been removed. Do not infer a protocol version from another release or
+treat protocol_unavailable as no_owner. A blank probe with zero exact
+editor targets now checks the bundle protocol offline without opening
+a socket. The live Local/Remote owner mapping remains unverified.

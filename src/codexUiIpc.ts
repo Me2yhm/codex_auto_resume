@@ -420,7 +420,6 @@ export async function probeCodexUiOwners(
   }
   const extension = vscode.extensions?.getExtension("openai.chatgpt");
   if (!extension) return { status: "official_missing", rows: unqueried() };
-  if (!threadIds.length) return { status: "no_targets", rows: [] };
   let version: number;
   try {
     const main = extension.packageJSON?.main;
@@ -431,6 +430,10 @@ export async function probeCodexUiOwners(
   } catch {
     return { status: "protocol_unavailable", rows: unqueried() };
   }
+
+  // A blank request without any editor is also a useful offline protocol
+  // compatibility check. Never open a socket unless there is an exact target.
+  if (!threadIds.length) return { status: "no_targets", ownerDiscoveryVersion: version, rows: [] };
 
   const rows: OwnerProbeRow[] = unqueried();
   // Intentionally discard even the normal IPC client's diagnostic logs.

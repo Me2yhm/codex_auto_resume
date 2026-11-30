@@ -365,3 +365,14 @@ test("read-only owner probe does not reconnect a closed diagnostic connection",a
   assert.deepEqual(h.frames.map(frame=>frame.method),["initialize"]);
   client.dispose();
 });
+
+test("empty target list checks owner protocol offline and never opens a socket",async t=>{
+  const h=await transport(t,{bundleSource:'({"thread-owner-discovery":13})'});
+  assert.deepEqual(await h.ipc.probeCodexUiOwners([]),{status:"no_targets",ownerDiscoveryVersion:13,rows:[]});
+  assert.equal(h.sockets.length,0);
+});
+test("unknown owner protocol is reported even with no exact editor targets",async t=>{
+  const unsupported=await transport(t,{bundleSource:'({"unrelated":1})'});
+  assert.deepEqual(await unsupported.ipc.probeCodexUiOwners([]),{status:"protocol_unavailable",rows:[]});
+  assert.equal(unsupported.sockets.length,0);
+});
