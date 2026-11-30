@@ -451,3 +451,51 @@ The driver verifies forwarded completion and editor presence, not
 rendered Webview content. A sign-in/unsupported-method gate is a partial
 result, not grounds to spoof authentication or disable production
 permissions. No installed extension or production src is modified.
+
+### Actual Windows official IDE shared-server result (2026-11-30)
+
+At ebc3d14, VS Code 1.148.0 with a copied official extension
+26.1120.50957 and bundled CLI 0.171.0-alpha.13.2 passed
+`scripts/probe-shared-ide.cjs` (exit 0, 50.43 seconds).
+The disposable profile verified the exact executable identity,
+workspace, token, extension installation boundary, and absence of
+production Auto Resume. It activated the unmodified official
+extension, initialized the shared App Server through the compiled
+fixture launcher, opened the exact synthetic custom editor, and
+observed successful thread/read, thread/resume, thread/turns/list,
+thread/items/list and thread/attachment/list responses. The external
+client submitted its second fixed synthetic turn only after the
+successful resume/subscription evidence. The adapter forwarded the
+completion with the exact second Turn fingerprint to the IDE stdio
+boundary; the driver still observed the same editor. Independent
+server history contained exactly two completed turns, with exactly
+two loopback fixture model requests and zero real conversation
+targets or rejected fixture model requests. Cleanup complete.
+
+The initial runs exposed case-sensitive Windows path comparison,
+buffered .NET redirected streams (a real small message arrived
+only at EOF), and legitimate IDE resume metadata rejected by the
+experimental allowlist. The launcher now flushes each chunk and
+has a native small-request-before-EOF test. The final experiment
+accepts matching fixture cwd/rollout/provider, bounded reasoning
+settings, and the observed Pages artifact tool disablement only
+(enabled:false, no approval or extra attributes). It never grants
+a tool approval or changes the provider or sandbox. Unknown config
+overrides and unauthorized methods remain blocked. Full Windows
+regression: 482 tests, 481 pass, 0 fail, 1 existing symlink skip.
+No production src or package configuration changed.
+
+**Limits / release gate:** PASS means actual official extension host
+transport and exact fixture subscription plus completion forwarding,
+not direct observation of rendered Webview content or proof of all
+official UI features. The experiment deliberately denies some official
+requests (including login, quota, tool/feature changes, sandbox
+service checks). The override is explicitly development-only. No
+production deployment, daemon migration, real credentials, real
+session, or Remote SSH validation was performed. The isolated provider
+and test-only guards are not an OS network sandbox. Before considering
+a production shared-server adapter, verify UI-visible event/history,
+startup/lifecycle, exact host identity, account and permission
+semantics, user approval routing, reconnect and independent windows.
+Do not promote this probe to a general-purpose transparent proxy or
+change the user's real CLI executable setting.
