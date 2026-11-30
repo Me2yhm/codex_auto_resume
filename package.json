@@ -33,6 +33,7 @@
     "onCommand:codexAutoResume.status",
     "onCommand:codexAutoResume.diagnoseMonitoring",
     "onCommand:codexAutoResume.diagnoseExactThread",
+    "onCommand:codexAutoResume.enrollRecoveryConversation",
     "onCommand:codexAutoResume.resumeNow",
     "onCommand:codexAutoResume.testOfficialSubmitBridge",
     "onCommand:codexAutoResume.testOfficialUiIpcBridge",
@@ -68,6 +69,10 @@
       {
         "command": "codexAutoResume.diagnoseExactThread",
         "title": "Codex Auto Resume: Inspect Exact Thread (Read-Only)"
+      },
+      {
+        "command": "codexAutoResume.enrollRecoveryConversation",
+        "title": "Codex Auto Resume: Enroll Recovery Conversation"
       },
       {
         "command": "codexAutoResume.resumeNow",

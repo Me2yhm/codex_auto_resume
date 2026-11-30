@@ -112,3 +112,23 @@ after asynchronous input verification), a scoped record must still have its
 exact editor tab in the current window. Closing or moving the tab preserves
 the record without sending or applying stale Review choices. This does not
 provide an authoritative window identity for sidebar-only sessions.
+
+## Explicit sidebar enrollment (fallback)
+
+The existing `thread-owner-discovery` IPC returns a host-wide client ID, not
+an authoritative mapping to the current VS Code window. The installed
+Windows official extension 26.1120.50957 exposes the Codex custom editor
+and sidebar commands in its manifest, but no public window-to-thread
+enumeration command was found there. This does not rule out a future
+official API or constitute a native Remote SSH verification.
+
+Use **Codex Auto Resume: Enroll Recovery Conversation** with the exact
+conversationId from the Codex Output log, then explicitly confirm opening
+that conversation as an editor. The command requires the matching custom
+editor in this window, checks workspace membership and a recent structured
+quota failure, excludes Primer conversations, and only queues the requested
+identity. If mounting fails or no matching tab appears, no recovery is
+enrolled. Keep the editor open; the existing window-scoped guard applies.
+This is not automatic sidebar enumeration. Enrollment never approves an
+input or submits a message, and existing records are not duplicated.
+Native Local and Remote route verification is still required.

@@ -18,6 +18,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand("codexAutoResume.status", () => controller.showStatus()),
     vscode.commands.registerCommand("codexAutoResume.diagnoseMonitoring", () => controller.diagnoseMonitoring()),
     vscode.commands.registerCommand("codexAutoResume.diagnoseExactThread", () => controller.diagnoseExactThread()),
+    vscode.commands.registerCommand("codexAutoResume.enrollRecoveryConversation", () => controller.enrollRecoveryConversation()),
     vscode.commands.registerCommand("codexAutoResume.inspectRecoveryInput", () => controller.inspectRecoveryInput()),
     vscode.commands.registerCommand("codexAutoResume.inspectRecoveryInteractions", () => controller.inspectRecoveryInteractions()),
     vscode.commands.registerCommand("codexAutoResume.reviewRecoveryInput", () => controller.reviewRecoveryInput()),

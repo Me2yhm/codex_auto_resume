@@ -332,3 +332,65 @@ test("a newly discovered editor-backed pending interruption retains scope withou
   assert.equal(h.context.workspaceState.get(ARMED_KEY), undefined);
   assert.equal(h.context.workspaceState.get("codexAutoResume.pendingQuotaCandidate")?.windowScoped, true);
 });
+
+function configureEnrollment(h, id = B, mount = true, confirmation = "Open and Enroll") {
+  h.vscode.window.showInputBox = async () => id;
+  h.vscode.window.showWarningMessage = async () => confirmation;
+  const original = h.vscode.commands.executeCommand;
+  h.vscode.commands.executeCommand = async (command, ...args) => {
+    await original(command, ...args);
+    if (mount && command === "vscode.openWith") attachWindowTabs(h, [B, C]);
+  };
+}
+
+test("explicit sidebar enrollment opens only the requested editor and queues only that exact quota failure", async t => {
+  t.mock.method(Date, "now", () => NOW);
+  const h = harness(t, { windowTabs: [] });
+  configureEnrollment(h);
+  await h.controller.enrollRecoveryConversation();
+  const entries = h.context.workspaceState.get(RECOVERY_BACKLOG_KEY);
+  assert.deepEqual(entries.map(entry => entry.threadId), [B]);
+  assert.equal(entries[0].windowScoped, true);
+  assert.equal(h.context.workspaceState.get(ARMED_KEY).threadId, A);
+  assert.equal(h.sends.length, 0);
+  assert.equal(h.vscode.executedCommands.length, 1);
+  assert.equal(h.vscode.executedCommands[0].command, "vscode.openWith");
+  assert.equal(h.vscode.executedCommands[0].args[0].path, "/local/" + B);
+});
+
+test("explicit enrollment cannot substitute another conversation if exact editor mount is unavailable", async t => {
+  t.mock.method(Date, "now", () => NOW);
+  const h = harness(t, { windowTabs: [C] });
+  configureEnrollment(h, B, false);
+  await h.controller.enrollRecoveryConversation();
+  assert.equal(h.context.workspaceState.get(RECOVERY_BACKLOG_KEY), undefined);
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.sends.length, 0);
+});
+
+test("enrollment cancellation or malformed ID performs no mount or recovery RPC", async t => {
+  t.mock.method(Date, "now", () => NOW);
+  const h = harness(t, { windowTabs: [] });
+  configureEnrollment(h, B, true, undefined);
+  h.vscode.window.showWarningMessage = async () => undefined;
+  await h.controller.enrollRecoveryConversation();
+  configureEnrollment(h, "not-a-uuid");
+  await h.controller.enrollRecoveryConversation();
+  assert.equal(h.vscode.executedCommands.length, 0);
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.sends.length, 0);
+});
+
+test("enrollment never creates a duplicate backlog record for the exact pending interruption", async t => {
+  t.mock.method(Date, "now", () => NOW);
+  const pendingKey = "codexAutoResume.pendingQuotaCandidate";
+  const pending = { threadId: B, cwd: "/workspace", turnId: "failed-" + B,
+    observedAtMs: NOW, reason: "usageLimitExceeded" };
+  const state = createMemoryMemento({ [pendingKey]: pending });
+  const h = harness(t, { workspaceState: state, windowTabs: [] });
+  configureEnrollment(h);
+  await h.controller.enrollRecoveryConversation();
+  assert.deepEqual(state.get(pendingKey), { ...pending, windowScoped: true });
+  assert.equal(state.get(RECOVERY_BACKLOG_KEY), undefined);
+  assert.equal(h.sends.length, 0);
+});

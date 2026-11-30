@@ -62,6 +62,7 @@ export class AutoResumeController implements vscode.Disposable {
   private readonly recovery: RecoveryCoordinator;
   private coordinationUnavailable = false;
   private reviewingInput = false;
+  private enrollingRecovery = false;
   private client?: CodexRpcClient;
   private timer?: NodeJS.Timeout;
   private running = false;
@@ -508,7 +509,93 @@ export class AutoResumeController implements vscode.Disposable {
     await vscode.window.showTextDocument(doc, { preview: true });
   }
 
+  /**
+   * Explicit fallback for sidebar conversations. An ID and a host-wide IPC
+   * owner alone are not current-window evidence. Only mount the user-chosen
+   * conversation and enroll if its exact custom editor actually appears here.
+   * Never submit or approve input from this command.
+   */
+  async enrollRecoveryConversation(): Promise<void> {
+    if (!this.canMonitor() || this.running || this.reviewingInput || this.enrollingRecovery) {
+      void vscode.window.showWarningMessage("Enable Auto Resume and wait for its current operation to finish before enrolling a conversation.");
+      return;
+    }
+    this.enrollingRecovery = true;
+    const epoch = this.lifecycleEpoch;
+    const currentEnrollment = () => this.canMonitor() && this.lifecycleEpoch === epoch;
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    try {
+      const threadId = (await vscode.window.showInputBox({
+        title: "Codex Auto Resume: Enroll Recovery Conversation",
+        prompt: "Paste the exact conversationId of your interrupted sidebar conversation. No message will be sent by enrollment.",
+        ignoreFocusOut: true,
+        validateInput: value => uuid.test(value.trim()) ? undefined : "Enter a complete Codex conversation UUID.",
+      }))?.trim().toLowerCase();
+      if (!threadId || !uuid.test(threadId) || !currentEnrollment()) return;
+      const choice = await vscode.window.showWarningMessage(
+        "Open this exact Codex conversation as an editor in the current window and check it for a recorded quota interruption? Enrollment does not approve saved input or send a continuation.",
+        { modal: true }, "Open and Enroll",
+      );
+      if (choice !== "Open and Enroll" || !currentEnrollment()) return;
+
+      if (await this.isRecordedPrimerThread(threadId) || !currentEnrollment()) {
+        void vscode.window.showWarningMessage("A dedicated Primer conversation cannot be enrolled as work.");
+        return;
+      }
+      // No sidebar fallback or generic command can establish window identity.
+      if (!this.windowConversationIds().has(threadId)) {
+        const route = vscode.Uri.file(`/${vscode.env?.remoteName ? "remote" : "local"}/${threadId}`).with({
+          scheme: "openai-codex", authority: "route",
+        });
+        await vscode.commands.executeCommand("vscode.openWith", route, "chatgpt.conversationEditor");
+      }
+      if (!currentEnrollment()) return;
+      if (!this.windowConversationIds().has(threadId)) {
+        void vscode.window.showWarningMessage("The exact Codex editor is not visible in this window. Open it manually and retry enrollment; nothing was queued.");
+        return;
+      }
+
+      await this.ensureClient();
+      if (!currentEnrollment()) return;
+      // Existing records remain authoritative, including unresolved dispatches.
+      const armed = this.armed();
+      const pending = this.pendingQuotaCandidate();
+      if (armed?.threadId.toLowerCase() === threadId || pending?.threadId.toLowerCase() === threadId ||
+          this.backlog().some(entry => entry.threadId.toLowerCase() === threadId)) {
+        if (armed?.threadId.toLowerCase() === threadId && !armed.dispatchPending && !armed.resumeTurnId) {
+          await this.saveArmed({ ...armed, windowScoped: true });
+        }
+        if (pending?.threadId.toLowerCase() === threadId) {
+          await this.savePendingQuotaCandidate({ ...pending, windowScoped: true });
+        }
+        this.availabilityCandidate = undefined;
+        void vscode.window.showInformationMessage("This exact conversation already has a saved recovery record. Existing input and dispatch evidence were preserved.");
+        return;
+      }
+      const result = await this.tryReadRateLimits();
+      if (!currentEnrollment()) return;
+      await this.collectWindowRecoveries(result.limits, threadId, epoch);
+      if (this.backlog().some(entry => entry.threadId.toLowerCase() === threadId)) {
+        this.availabilityCandidate = undefined;
+        void vscode.window.showInformationMessage("Conversation queued. Input review and independent quota confirmation still apply; no continuation was sent by enrollment.");
+      } else {
+        void vscode.window.showWarningMessage("No eligible quota-failed conversation was enrolled. Verify the exact editor, workspace, latest Turn, recency and queue capacity.");
+      }
+    } catch (error) {
+      this.output.appendLine(`[auto-resume] explicit enrollment failed: ${(error as Error).message}`);
+      void vscode.window.showWarningMessage("Enrollment could not be verified. No continuation was sent.");
+    } finally {
+      this.enrollingRecovery = false;
+      this.renderStatus();
+      this.scheduleNextTick();
+    }
+  }
+
   async resumeNow(): Promise<void> {
+    if (this.enrollingRecovery || this.reviewingInput) {
+      void vscode.window.showWarningMessage("Wait for the current recovery operation to finish.");
+      return;
+    }
     if (this.inputRecoveryEnabled() && this.armed()?.recoveryPlan?.action === "needs_review") {
       await this.reviewRecoveryInput();
       return;
@@ -940,7 +1027,10 @@ export class AutoResumeController implements vscode.Disposable {
 
   /** An explicit per-input choice queues an action; it never bypasses quota guards. */
   async reviewRecoveryInput(): Promise<void> {
-    if (this.reviewingInput) return;
+    if (this.reviewingInput || this.enrollingRecovery || this.running) {
+      void vscode.window.showWarningMessage("Wait for the current recovery operation to finish before reviewing input.");
+      return;
+    }
     if (!this.inputRecoveryEnabled()) {
       void vscode.window.showWarningMessage("Enable input-aware recovery before reviewing a saved input.");
       return;
@@ -1073,6 +1163,7 @@ export class AutoResumeController implements vscode.Disposable {
       void vscode.window.showInformationMessage(`Saved recovery action: ${action}. Two fresh available-quota reads are still required; nothing was sent by this command.`);
     } finally {
       this.reviewingInput = false;
+      this.scheduleNextTick();
     }
   }
 
@@ -1093,7 +1184,7 @@ export class AutoResumeController implements vscode.Disposable {
   }
 
   private async tick(): Promise<void> {
-    if (!this.enabled() || this.disposed || this.running) return;
+    if (!this.enabled() || this.disposed || this.running || this.enrollingRecovery || this.reviewingInput) return;
     this.running = true;
     this.tickEpoch = this.lifecycleEpoch;
     try {
@@ -1870,17 +1961,24 @@ export class AutoResumeController implements vscode.Disposable {
    * Window-local discovery only. A thread/list result is a workspace match,
    * never enough by itself to identify the window that owns the conversation.
    */
-  private async collectWindowRecoveries(limits: RateLimitSnapshot | null): Promise<void> {
+  private async collectWindowRecoveries(limits: RateLimitSnapshot | null, onlyThreadId?: string, epoch?: number): Promise<void> {
+    const valid = () => this.canMonitor() && (epoch === undefined || epoch === this.lifecycleEpoch);
     const windowIds = this.windowConversationIds();
+    if (onlyThreadId) {
+      for (const id of windowIds) if (id !== onlyThreadId) windowIds.delete(id);
+    }
     if (!windowIds.size) return;
     const folders = vscode.workspace.workspaceFolders?.map(folder => folder.uri.fsPath) ?? [];
     if (!folders.length) return;
     const queued = new Set(this.backlog().map(item => item.threadId.toLowerCase()));
     if (this.armed()) queued.add(this.armed()!.threadId.toLowerCase());
+    const pending = this.pendingQuotaCandidate();
+    if (pending) queued.add(pending.threadId.toLowerCase());
     const primerState = this.context.globalState.get<QuotaPrimerState>(QUOTA_PRIMER_STATE_KEY);
     const journalRead = await readQuotaPrimerSendJournal(this.context.globalStorageUri.fsPath);
     const journal = journalRead.status === "ready" ? journalRead.journal : undefined;
-    const primerIds = [...(journal?.knownPrimerThreadIds ?? []), ...(journal?.threadId ? [journal.threadId] : [])];
+    const primerIds = [...(journal?.knownPrimerThreadIds ?? []), ...(journal?.threadId ? [journal.threadId] : []),
+      ...(journal?.pending ? [journal.pending.threadId] : [])];
     const recentCutoff = Date.now() - Math.max(5,
       vscode.workspace.getConfiguration("codexAutoResume").get<number>("recentThreadMinutes", 480)) * 60_000;
     // Only when a current-window editor gives exact ID evidence may we
@@ -1905,15 +2003,15 @@ export class AutoResumeController implements vscode.Disposable {
         }
       if (!Array.isArray(response?.data)) return;
       for (const thread of response.data) {
-        if (!thread || !windowIds.has(thread.id.toLowerCase()) ||
-            queued.has(thread.id.toLowerCase()) ||
+        if (!thread || typeof thread.id !== "string" || typeof thread.cwd !== "string" ||
+            !windowIds.has(thread.id.toLowerCase()) || queued.has(thread.id.toLowerCase()) ||
             !isThreadCwdInsideWorkspace(thread.cwd, folders) ||
             !Number.isFinite(thread.updatedAt) ||
             thread.updatedAt * 1000 < recentCutoff ||
             isPrimerThread(thread, primerState, primerIds)) continue;
         const latest = await this.latestTurn(thread.id);
         const reason = classifyLimitError(latest);
-        if (!latest || !reason || !this.canMonitor()) continue;
+        if (!latest || !reason || !valid()) continue;
         const record: ArmedResume = {
           threadId: thread.id, cwd: thread.cwd, armedAtMs: Date.now(), windowScoped: true,
           resetAtMs: this.computeResetAt(limits) ?? 0,
@@ -1925,8 +2023,9 @@ export class AutoResumeController implements vscode.Disposable {
         record.recoveryPlan = await materializePastedTxt(classifyRecoveryHistory(history, {
           nowMs: Date.now(), policy: this.userOnlyPolicy(),
         }));
-        if (!this.canMonitor()) return;
-        if (!this.windowConversationIds().has(thread.id.toLowerCase())) continue;
+        if (!valid()) return;
+        if (!this.windowConversationIds().has(thread.id.toLowerCase()) ||
+            this.pendingQuotaCandidate()?.threadId.toLowerCase() === thread.id.toLowerCase()) continue;
         const current = this.backlog();
         const next = enqueueRecovery(current, record, this.armed()?.threadId);
         if (next.length !== current.length) {
