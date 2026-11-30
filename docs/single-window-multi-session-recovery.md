@@ -392,3 +392,13 @@ HTTP Upgrade followed by WebSocket frames, as documented by App Server.
 The developer-only probe now validates the upgrade, masks client frames,
 bounds payloads, and handles fragmented server text and ping/pong. Its
 codec is tested separately; it is not a production replacement transport.
+
+Both isolated native proxy clients initialized and observed the same
+newly loaded thread. Empty thread resume returned -32600 / no rollout
+found, not active-writer conflict. Default mode records that outcome.
+Optional --fixture-turns uses a two-response SSE fixture bound only
+to 127.0.0.1 on an ephemeral port; no bearer token or upstream proxy.
+Only the newly created fixture ID and fixed synthetic input may be
+used. The mode attempts persisted same-thread resume and cross-client
+completion/history without real model quota; it is not a product
+transport and does not establish live IDE integration.

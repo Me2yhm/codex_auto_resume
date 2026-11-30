@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 "use strict";
 // Developer-only compatibility experiment. Never attach to a real daemon,
-// real conversation, user configuration or account. Does not submit turns.
+// real conversation, user configuration or account. Optional synthetic
+// turns talk only to a purpose-built loopback model fixture.
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 const { createProbeWebSocket } = require("./probe-websocket.cjs");
 const assert = require("node:assert/strict");
+const { createFixtureModel } = require("./probe-fixture-model.cjs");
+const FIXTURE_INPUT = [{ type: "text", text: "Synthetic transport fixture.", text_elements: [] }];
 
 const TIMEOUT_MS = 12_000;
 const ALLOWED = new Set(["initialize", "thread/loaded/list", "thread/start", "thread/read", "thread/resume"]);
@@ -111,6 +114,7 @@ function protectFixtureRoot(root) {
 function classify(message) {
   const text = String(message);
   if (/socket directory is not private|fixture acl/i.test(text)) return "socket_directory_not_private";
+  if (/no rollout found/i.test(text)) return "no_rollout";
   if (/active writer|another writer/i.test(text)) return "writer_conflict";
   if (/10050|dead network|network.*down/i.test(text)) return "socket_network_unavailable";
   if (/not supported|unsupported|not implemented/i.test(text)) return "unsupported";
@@ -139,11 +143,12 @@ function childProcess(binary, args, env, cwd) {
   return row;
 }
 
-function proxy(binary, env, root, socketPath, label, requests) {
+function proxy(binary, env, root, socketPath, label, requests, allowFixtureTurns) {
   const proc = childProcess(binary, ["app-server", "proxy", "--sock", socketPath], env, root);
   let nextId = 0;
   const pending = new Map();
-  let socket;
+  let socket, fixtureId;
+  const completed = new Map();
   const rejectAll = error => {
     for (const item of pending.values()) { clearTimeout(item.timer); item.reject(error); }
     pending.clear();
@@ -159,8 +164,12 @@ function proxy(binary, env, root, socketPath, label, requests) {
       proc.child.kill();
       return;
     }
+    if (message.method === "turn/completed" && message.id === undefined && fixtureId && message.params?.threadId === fixtureId) {
+      const turn = message.params.turn;
+      if (typeof turn?.id === "string" && completed.size < 8) completed.set(turn.id, turn.status);
+    }
     const item = pending.get(message.id);
-    if (!item) return; // Ignore notification payloads.
+    if (!item) return; // Ignore other notification payloads.
     pending.delete(message.id);
     clearTimeout(item.timer);
     if (message.error) {
@@ -180,7 +189,10 @@ function proxy(binary, env, root, socketPath, label, requests) {
   socket.ready.catch(() => {});
   proc.done.then(() => socket.dispose());
   function request(method, params = {}) {
-    assert(ALLOWED.has(method), "Method not permitted by isolated probe");
+    assert(ALLOWED.has(method) || (method === "turn/start" && allowFixtureTurns &&
+      fixtureId && params.threadId === fixtureId && JSON.stringify(params.input) === JSON.stringify(FIXTURE_INPUT)),
+      "Method not permitted by isolated probe");
+    if (["thread/read", "thread/resume"].includes(method)) assert(fixtureId && params.threadId === fixtureId, "Not the synthetic thread");
     assert(!proc.exited, "Proxy exited");
     const id = ++nextId;
     requests.push([label, method]);
@@ -196,7 +208,16 @@ function proxy(binary, env, root, socketPath, label, requests) {
     await request("initialize", { clientInfo: { name: "codex-auto-resume-probe", title: "Isolated shared App Server probe", version: "0.0.1" } });
     socket.send(JSON.stringify({ method: "initialized", params: {} }));
   }
-  return { proc, request, initialize };
+  return {
+    proc, request, initialize,
+    setFixtureId(id) { assert(!fixtureId || fixtureId === id); fixtureId = id; },
+    async waitCompleted(id) {
+      const deadline = Date.now() + TIMEOUT_MS;
+      while (!completed.has(id) && !proc.exited && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+      if (!completed.has(id)) throw new Error("Synthetic turn completion timed out");
+      if (completed.get(id) !== "completed") throw new Error("Synthetic turn did not complete");
+    },
+  };
 }
 
 async function stop(row) {
@@ -243,17 +264,21 @@ function removeFixture(root) {
   fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
 }
 
-async function run(binary) {
+async function run(binary, withFixtureTurns = false) {
   assert(typeof binary === "string" && path.isAbsolute(binary), "Pass the exact absolute path to the installed Codex executable");
   assert(fs.statSync(binary).isFile(), "Expected a regular executable file");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "car-"));
-  const report = { result: "FAIL", transport: "private_unix_socket_websocket", stage: "fixture_setup", requests: [], realConversationTargets: 0, turnRequests: 0 };
-  let server, a, b;
+  const report = { result: "FAIL", transport: "private_unix_socket_websocket", stage: "fixture_setup",
+    mode: withFixtureTurns ? "synthetic_turns" : "no_turns", requests: [], checks: {},
+    realConversationTargets: 0, turnRequests: 0, fixtureModelRequests: 0 };
+  let server, a, b, model;
   try {
     protectFixtureRoot(root);
     const env = isolatedEnvironment(root);
     const socket = path.join(root, "probe.sock");
-    fs.writeFileSync(path.join(env.CODEX_HOME, "config.toml"), CONFIG, { mode: 0o600, flag: "wx" });
+    if (withFixtureTurns) model = await createFixtureModel();
+    const config = model ? CONFIG.replace("http://127.0.0.1:1/v1", model.baseUrl) : CONFIG;
+    fs.writeFileSync(path.join(env.CODEX_HOME, "config.toml"), config, { mode: 0o600, flag: "wx" });
     report.stage = "startup";
     server = childProcess(binary, ["app-server", "--listen", "unix://" + socket], env, root);
     server.child.stdout.resume();
@@ -265,11 +290,12 @@ async function run(binary) {
     }
     if (!socketEntryPresent(root) || server.exited) throw new Error(server.stderr || "Private socket startup timed out");
     report.stage = "client_a_initialize";
-    a = proxy(binary, env, root, socket, "A", report.requests);
+    a = proxy(binary, env, root, socket, "A", report.requests, withFixtureTurns);
     await a.initialize();
     report.stage = "client_b_initialize";
-    b = proxy(binary, env, root, socket, "B", report.requests);
+    b = proxy(binary, env, root, socket, "B", report.requests, withFixtureTurns);
     await b.initialize();
+    report.checks.twoClientsInitialized = true;
     report.stage = "empty_shared_server";
     const [beforeA, beforeB] = await Promise.all([a.request("thread/loaded/list"), b.request("thread/loaded/list")]);
     assert.deepEqual(beforeA.data, []);
@@ -278,14 +304,52 @@ async function run(binary) {
     const started = await a.request("thread/start", { cwd: root, model: "fixture-model", modelProvider: "fixture", ephemeral: false });
     const id = started.thread?.id;
     assert(typeof id === "string" && id.length > 0, "Missing synthetic thread identity");
+    a.setFixtureId(id); b.setFixtureId(id);
     report.stage = "observe_same_loaded_thread";
     const list = await b.request("thread/loaded/list");
     assert(list.data.includes(id), "Second client does not see the same loaded thread");
-    report.stage = "resume_same_synthetic_thread";
-    // The only resume target is the newly created fixture in our empty
-    // isolated server. No Turn is started, and no user ID is accepted.
-    const resumed = await b.request("thread/resume", { threadId: id, excludeTurns: true });
-    assert.equal(resumed.thread?.id, id);
+    report.checks.sharedLoadedIdentity = true;
+    if (!withFixtureTurns) {
+      report.stage = "resume_empty_fixture";
+      try {
+        const resumed = await b.request("thread/resume", { threadId: id, excludeTurns: true });
+        assert.equal(resumed.thread?.id, id);
+        report.checks.emptyResume = "accepted";
+      } catch (error) {
+        if (error.rpcCode !== -32600 || classify(error.message) !== "no_rollout") throw error;
+        report.checks.emptyResume = "no_rollout";
+      }
+    } else {
+      async function start(client) {
+        const result = await client.request("turn/start", { threadId: id, input: FIXTURE_INPUT });
+        assert(typeof result.turn?.id === "string");
+        return result.turn.id;
+      }
+      report.stage = "first_fixture_turn";
+      const first = await start(a);
+      await a.waitCompleted(first);
+      report.checks.firstFixtureTurn = true;
+      report.stage = "resume_persisted_fixture";
+      const resumed = await b.request("thread/resume", { threadId: id, excludeTurns: true });
+      assert.equal(resumed.thread?.id, id);
+      report.checks.sameThreadResumed = true;
+      report.stage = "second_fixture_turn";
+      const second = await start(b);
+      assert.notEqual(second, first);
+      await b.waitCompleted(second);
+      report.checks.secondFixtureTurn = true;
+      report.stage = "observe_other_client_completion";
+      await a.waitCompleted(second);
+      report.checks.crossClientCompletion = true;
+      report.stage = "verify_history";
+      const history = await a.request("thread/read", { threadId: id, includeTurns: true });
+      assert.equal(history.thread?.id, id);
+      assert.deepEqual(history.thread.turns.map(turn => turn.id), [first, second]);
+      assert(history.thread.turns.every(turn => turn.status === "completed"));
+      assert.equal(model.state.accepted, 2);
+      assert.equal(model.state.rejected, 0);
+      report.checks.sameTwoTurnHistory = true;
+    }
     const after = await a.request("thread/loaded/list");
     assert(after.data.includes(id), "First client lost the shared loaded identity");
     report.stage = "complete";
@@ -298,6 +362,12 @@ async function run(binary) {
       try { await stop(child); } catch { report.result = "FAIL"; report.cleanup = "child_exit_unconfirmed"; }
     }
     report.serverExitCode = server?.exitCode ?? null;
+    report.turnRequests = report.requests.filter(([, method]) => method === "turn/start").length;
+    report.fixtureModelRequests = model?.state.accepted ?? 0;
+    if (model) {
+      report.fixtureRejectedRequests = model.state.rejected;
+      try { await model.close(); } catch { report.result = "FAIL"; report.cleanup = "fixture_model_exit_unconfirmed"; }
+    }
     if (!report.cleanup) {
       try { removeFixture(root); report.cleanup = "complete"; }
       catch { report.cleanup = "temporary_files_retained"; }
@@ -308,10 +378,10 @@ async function run(binary) {
 
 module.exports = { isolatedEnvironment, classify, socketEntryPresent };
 if (require.main === module) {
-  if (process.argv.length !== 3) {
-    console.error("Usage: node scripts/probe-shared-app-server.cjs ABSOLUTE_CODEX_EXECUTABLE");
+  if (process.argv.length !== 3 && !(process.argv.length === 4 && process.argv[3] === "--fixture-turns")) {
+    console.error("Usage: node scripts/probe-shared-app-server.cjs ABSOLUTE_CODEX_EXECUTABLE [--fixture-turns]");
     process.exitCode = 2;
-  } else run(process.argv[2]).then(report => {
+  } else run(process.argv[2], process.argv[3] === "--fixture-turns").then(report => {
     console.log(JSON.stringify(report));
     process.exitCode = report.result === "PASS" && report.cleanup === "complete" ? 0 : 1;
   }).catch(error => {

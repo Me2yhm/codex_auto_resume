@@ -49,3 +49,7 @@ test("fixture socket readiness is based on a directory entry, not a Node stat", 
   fs.writeFileSync(path.join(root, "probe.sock"), "");
   assert.equal(socketEntryPresent(root), true);
 });
+
+test("empty synthetic thread rollout rejection is distinct from writer conflict", () => {
+  assert.equal(classify("no rollout found for thread id fixture"), "no_rollout");
+});
