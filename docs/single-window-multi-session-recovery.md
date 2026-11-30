@@ -192,3 +192,22 @@ Identical recovery classifications do not rewrite the shared snapshot just
 to refresh a diagnostic observation timestamp. A shared queue takes
 precedence over the legacy direct Resume Now path. Conflicts before the
 first IPC request release only the definitively unsent host dispatch claim.
+
+## Overall review: interruption evidence and closed-window scheduling
+
+A stored quota reason does not authorize a send if the exact latest Turn
+now has a contradictory error or is not failed/interrupted. An older
+exact structured-quota record can still tolerate a temporarily omitted
+error, but a newly observed positive quota error must remain positive
+through final IPC preflight. A nonterminal Turn with a stale error field
+does not establish a fresh quota failure. A later quota-failed Turn of
+the same tracked conversation is retained even if input-aware recovery
+is disabled.
+
+A closed/moved ordinary Armed editor yields to a different exact visible
+queued conversation only after two independent available-quota reads
+bound to that candidate, avoiding unconditional cross-window rotation.
+Already-started dispatches may be reconciled by their exact persisted
+identity without a visible editor, but that read-only reconciliation
+cannot send. Ambiguous dispatches remain protected. Malformed persisted
+dispatch markers and conflicting tracked/pending markers fail closed.

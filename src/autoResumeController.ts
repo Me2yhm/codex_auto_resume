@@ -1300,8 +1300,7 @@ export class AutoResumeController implements vscode.Disposable {
       const backlog = snapshot.backlog;
       if (!armed || (armed.recoveryPlan?.action === "needs_review" &&
                      !armed.dispatchPending && !armed.resumeTurnId)) {
-        const eligible = backlog.filter(item => ids.has(item.threadId.toLowerCase()) &&
-          item.recoveryPlan?.action !== "needs_review");
+        const eligible = backlog.filter(item => ids.has(item.threadId.toLowerCase()));
         const chosen = selectNextRecovery(eligible, true);
         if (chosen) {
           const nextBacklog = backlog.filter(item => item.threadId !== chosen.selected.threadId &&
@@ -1327,16 +1326,38 @@ export class AutoResumeController implements vscode.Disposable {
         return;
       }
 
-      if (armed && !this.hasRecoveryWindowEvidence(armed)) {
-        // The shared workspace store can be read by another VS Code window
-        // opening the same folder. Never dispatch another window's saved work.
-        // Its owner window can still progress it. We may discover this window's
-        // other custom-editor conversations into the backlog.
-        this.availabilityCandidate = undefined;
-        await this.collectWindowRecoveries(limits);
-        return;
+      if (armed && !this.hasRecoveryWindowEvidence(armed) &&
+          !armed.dispatchPending && !armed.resumeTurnId) {
+        // A closed/moved editor must not strand the rest of the queue.
+        // Only rotate the active slot after independent quota confirmation
+        // of a locally visible candidate. Never send the foreign record.
+        const current = this.recoveryState();
+        const local = selectNextRecovery(current.backlog.filter(item =>
+          ids.has(item.threadId.toLowerCase()) &&
+          this.windowConversationIds().has(item.threadId.toLowerCase())), true);
+        if (local && this.quotaLooksAvailable(limits)) {
+          const candidate: ArmedResume = { ...local.selected, windowScoped: true };
+          if (candidate.dispatchPending || candidate.resumeTurnId ||
+              this.observeQuotaConfirmation(candidate)) {
+            const backlog = current.backlog.filter(item => item.threadId !== candidate.threadId);
+            backlog.push({ ...armed, windowScoped: true });
+            await this.saveRecoveryState({ armed: candidate, backlog }, current);
+            armed = candidate;
+            this.output.appendLine("[auto-resume] yielded a non-visible active conversation to another exact window-visible recovery");
+          } else {
+            await this.collectWindowRecoveries(limits);
+            return;
+          }
+        } else {
+          this.availabilityCandidate = undefined;
+          await this.collectWindowRecoveries(limits);
+          return;
+        }
       }
 
+      // Exact persisted dispatches can be reconciled read-only after their
+      // editors close. An ambiguous result stays protected; no foreign
+      // continuation is submitted by either verification branch.
       if (armed?.resumeTurnId) {
         this.availabilityCandidate = undefined;
         await this.checkTrackedResumeAttempt(armed, limits);
@@ -1541,21 +1562,27 @@ export class AutoResumeController implements vscode.Disposable {
       return;
     }
 
+    if (!this.observeQuotaConfirmation(armed)) return;
+    this.availabilityCandidate = undefined;
+    if (!this.canMonitor() || this.armed()?.threadId !== armed.threadId ||
+        this.armed()?.armedAtMs !== armed.armedAtMs) return;
+    this.output.appendLine(`[auto-resume] ${Date.now() < armed.resetAtMs ? "confirmed early resume" : "confirmed quota recovery"} for ${armed.threadId}`);
+    await this.tryAutomaticResume(armed);
+  }
+
+  /** Requires an independently available account read on each observation. */
+  private observeQuotaConfirmation(armed: ArmedResume): boolean {
     const now = Date.now();
     const candidate = this.availabilityCandidate;
-    const evidence = this.sharedState ? JSON.stringify([armed.interruptedTurnId, armed.windowScoped,
-      armed.recoveryPlan?.fingerprint, armed.recoveryPlan?.action, armed.recoveryPlan?.approval, armed.replayAttempts]) : undefined;
+    const evidence = JSON.stringify([armed.interruptedTurnId, armed.windowScoped,
+      armed.recoveryPlan?.fingerprint, armed.recoveryPlan?.action, armed.recoveryPlan?.approval, armed.replayAttempts]);
     if (!candidate || candidate.threadId !== armed.threadId || candidate.armedAtMs !== armed.armedAtMs ||
         candidate.evidence !== evidence || now - candidate.observedAtMs > AVAILABILITY_CONFIRMATION_TIMEOUT_MS) {
       this.availabilityCandidate = { threadId: armed.threadId, armedAtMs: armed.armedAtMs, observedAtMs: now, evidence };
       this.output.appendLine(`[auto-resume] ${now < armed.resetAtMs ? "early availability detected" : "availability detected"}; confirming with an independent read in 10s`);
-      return;
+      return false;
     }
-    if (now - candidate.observedAtMs < AVAILABILITY_CONFIRMATION_MS) return;
-    this.availabilityCandidate = undefined;
-    if (!this.canMonitor() || this.armed()?.armedAtMs !== armed.armedAtMs) return;
-    this.output.appendLine(`[auto-resume] ${now < armed.resetAtMs ? "confirmed early resume" : "confirmed quota recovery"} for ${armed.threadId}`);
-    await this.tryAutomaticResume(armed);
+    return now - candidate.observedAtMs >= AVAILABILITY_CONFIRMATION_MS;
   }
 
   private async tryAutomaticResume(armed: ArmedResume): Promise<void> {
@@ -1590,9 +1617,9 @@ export class AutoResumeController implements vscode.Disposable {
       if (tracking?.resumeTurnId) await this.checkTrackedResumeAttempt(tracking, null);
       return;
     }
-    if (armed.reason === "rateLimitReached" && !classifyLimitError(before)) {
+    if (!hasQuotaInterruptionEvidence(armed, before)) {
       if (this.lastUnconfirmedLegacyThread !== armed.threadId) {
-        this.output.appendLine(`[auto-resume] retaining legacy armed thread ${armed.threadId}; its structured quota cause must be confirmed before automatic continuation`);
+        this.output.appendLine(`[auto-resume] retaining armed thread ${armed.threadId}; its current interruption no longer proves a quota failure`);
         this.lastUnconfirmedLegacyThread = armed.threadId;
       }
       return;
@@ -1678,7 +1705,8 @@ export class AutoResumeController implements vscode.Disposable {
         }
         if (!this.canMonitor() || this.armed()?.dispatchPending?.hostClaimToken !== claim.record.token ||
             !latest || latest.id !== before.id ||
-            (latest.status !== "failed" && latest.status !== "interrupted")) {
+            !hasQuotaInterruptionEvidence(armed, latest) ||
+            (classifyLimitError(before) !== undefined && classifyLimitError(latest) === undefined)) {
           throw new WorkContinuationPreflightCancelled("work conversation changed during owner discovery");
         }
         } catch (error) {
@@ -1834,7 +1862,7 @@ export class AutoResumeController implements vscode.Disposable {
       return "pending";
     }
 
-    if (this.inputRecoveryEnabled() && ["completed", "interrupted", "failed"].includes(turn.status)) {
+    if (["completed", "interrupted", "failed"].includes(turn.status)) {
       const latest = await this.latestTurn(armed.threadId);
       if (!this.canMonitor() || this.armed()?.resumeTurnId !== resumeTurnId) return "pending";
       if (latest && latest.id !== resumeTurnId && isQuotaFailure(latest)) {
@@ -1849,7 +1877,7 @@ export class AutoResumeController implements vscode.Disposable {
           replayAttempts: 0, replaySourceTurnId: undefined, replayTurnId: undefined, dispatchPending: undefined,
         };
         await this.saveArmed(next);
-        await this.prepareRecoveryInput(next);
+        if (this.inputRecoveryEnabled()) await this.prepareRecoveryInput(next);
         return "rearmed";
       }
     }
@@ -2470,10 +2498,21 @@ function formatThreadSource(source: unknown): string {
 }
 
 function classifyLimitError(turn: CodexTurn | undefined): ArmedResume["reason"] | undefined {
-  const info = turn?.error?.codexErrorInfo;
+  if (!turn || !["failed", "interrupted"].includes(turn.status)) return undefined;
+  const info = turn.error?.codexErrorInfo;
   if (info === "usageLimitExceeded") return "usageLimitExceeded";
   if (info === "rateLimitExceeded") return "rateLimitExceeded";
   return undefined;
+}
+
+/** Preserve a formerly confirmed exact interruption when the backend
+ * temporarily omits its error, but never accept contradictory errors or
+ * an account-only record lacking an exact Turn. */
+function hasQuotaInterruptionEvidence(armed: ArmedResume, turn: CodexTurn): boolean {
+  if (!["failed", "interrupted"].includes(turn.status)) return false;
+  if (classifyLimitError(turn)) return true;
+  return turn.error === null && armed.interruptedTurnId === turn.id &&
+    (armed.reason === "usageLimitExceeded" || armed.reason === "rateLimitExceeded");
 }
 
 function stableObservationKey(

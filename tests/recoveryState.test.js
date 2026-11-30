@@ -45,3 +45,15 @@ test("legacy matching pending after active write is safely reconciled, conflicti
   assert.throws(() => readRecoveryState(createMemoryMemento({ [LEGACY_ARMED_KEY]: a,
     [LEGACY_PENDING_KEY]: { ...pending, turnId: "other" } })), /Conflicting/);
 });
+
+test("malformed or conflicting dispatch markers cannot be treated as no dispatch", () => {
+  for (const changes of [
+    { dispatchPending: null }, { dispatchPending: false }, { dispatchPending: {} },
+    { dispatchPending: { sentAtMs: 1, hostClaimToken: "token" } },
+    { dispatchPending: { sentAtMs: Infinity } }, { resumeTurnId: "" },
+    { dispatchPending: { sentAtMs: 1 }, resumeTurnId: "already-tracked" },
+    { replayAttempts: -1 }, { replayAttempts: 0.5 },
+  ]) {
+    assert.throws(() => validateRecoveryState({ schemaVersion: 1, armed: { ...a, ...changes }, backlog: [] }), /Invalid/);
+  }
+});

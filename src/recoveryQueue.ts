@@ -1,8 +1,23 @@
 import type { ArmedResume } from "./types";
 
-/** Backlog only: the active record remains in the legacy single-target slot. */
+/** Legacy backlog key, retained solely for migration. */
 export const RECOVERY_BACKLOG_KEY = "codexAutoResume.recoveryBacklog.v1";
 export const MAX_RECOVERY_BACKLOG = 64;
+
+function optionalId(value: unknown): boolean {
+  return value === undefined || (typeof value === "string" && value.trim().length > 0);
+}
+function optionalTime(value: unknown): boolean {
+  return value === undefined || (typeof value === "number" && Number.isFinite(value) && value >= 0);
+}
+function validDispatch(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  return typeof row.sentAtMs === "number" && Number.isFinite(row.sentAtMs) && row.sentAtMs >= 0 &&
+    optionalId(row.beforeTurnId) && optionalId(row.hostClaimToken) &&
+    (row.hostClaimToken === undefined || row.beforeTurnId !== undefined);
+}
 
 export function isArmedResume(value: unknown): value is ArmedResume {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -11,8 +26,15 @@ export function isArmedResume(value: unknown): value is ArmedResume {
     typeof item.cwd === "string" &&
     typeof item.armedAtMs === "number" && Number.isFinite(item.armedAtMs) &&
     typeof item.resetAtMs === "number" && Number.isFinite(item.resetAtMs) &&
-    ["usageLimitExceeded", "rateLimitExceeded", "rateLimitReached"].includes(String(item.reason)) &&
-    (item.interruptedTurnId === undefined || typeof item.interruptedTurnId === "string") &&
+    typeof item.reason === "string" &&
+    ["usageLimitExceeded", "rateLimitExceeded", "rateLimitReached"].includes(item.reason) &&
+    optionalId(item.interruptedTurnId) && optionalId(item.resumeTurnId) &&
+    optionalId(item.replaySourceTurnId) && optionalId(item.replayTurnId) &&
+    optionalTime(item.resumeStartedAtMs) && optionalTime(item.resumeInProgressSinceMs) &&
+    (item.replayAttempts === undefined || (typeof item.replayAttempts === "number" &&
+      Number.isSafeInteger(item.replayAttempts) && item.replayAttempts >= 0)) &&
+    validDispatch(item.dispatchPending) &&
+    !(item.resumeTurnId !== undefined && item.dispatchPending !== undefined) &&
     (item.windowScoped === undefined || item.windowScoped === true);
 }
 

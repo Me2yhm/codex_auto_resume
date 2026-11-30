@@ -473,3 +473,46 @@ test("a review-only backlog does not rediscover its conversation into the active
   assert.ok(!h.logs.some(line => line.includes("tick failed")));
   assert.equal(h.sends.length, 0);
 });
+
+test("a closed active editor yields only after two fresh quota reads for another visible conversation", async t => {
+  let now = NOW;
+  t.mock.method(Date, "now", () => now);
+  const h = harness(t, { active: recovery(A, { windowScoped: true }),
+    backlog: [recovery(B, { windowScoped: true })], windowTabs: [B] });
+  h.setRequestHandler((method, params) => {
+    if (method === "account/rateLimits/read") return rateLimits(true);
+    if (method === "thread/turns/list") return { data: [failedTurn(params.threadId)], nextCursor: null };
+    if (method === "thread/list") return { data: [], nextCursor: null };
+    throw new Error("Unexpected " + method);
+  });
+  await h.tick();
+  assert.equal(readRecoverySlot(h.context.workspaceState, ARMED_KEY).threadId, A);
+  assert.equal(h.sends.length, 0);
+  now += 9_999;
+  await h.tick();
+  assert.equal(h.sends.length, 0);
+  now++;
+  await h.tick();
+  assert.equal(h.sends.length, 1);
+  assert.equal(h.sends[0].threadId, B);
+  assert.equal(readRecoverySlot(h.context.workspaceState, ARMED_KEY).threadId, B);
+  assert.deepEqual(readRecoverySlot(h.context.workspaceState, RECOVERY_BACKLOG_KEY), [recovery(A, { windowScoped: true })]);
+});
+
+test("a closed tracked editor can be reconciled without dispatch or remount", async t => {
+  t.mock.method(Date, "now", () => NOW);
+  const h = harness(t, { active: recovery(A, { windowScoped: true, resumeTurnId: "accepted-a" }),
+    backlog: [recovery(B, { windowScoped: true })], windowTabs: [B] });
+  h.setRequestHandler((method, params) => {
+    if (method === "account/rateLimits/read") return rateLimits(false);
+    if (method === "thread/list") return { data: [], nextCursor: null };
+    if (method === "thread/turns/list" && params.threadId === A)
+      return { data: [{ id: "accepted-a", status: "completed", error: null }], nextCursor: null };
+    throw new Error("Unexpected " + method);
+  });
+  await h.tick();
+  assert.equal(readRecoverySlot(h.context.workspaceState, ARMED_KEY), undefined);
+  assert.equal(readRecoverySlot(h.context.workspaceState, RECOVERY_BACKLOG_KEY)[0].threadId, B);
+  assert.equal(h.sends.length, 0);
+  assert.equal(h.vscode.executedCommands.length, 0);
+});
