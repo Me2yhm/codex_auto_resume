@@ -1,7 +1,7 @@
 const test=require("node:test");
 const assert=require("node:assert/strict");
 const path=require("node:path");
-const {decide,validInvocation,rejectedResumeFields}=require("../scripts/probe-ide-bridge.cjs");
+const {decide,validInvocation,rejectedResumeFields,rejectedConfigFields}=require("../scripts/probe-ide-bridge.cjs");
 const A="11111111-1111-4111-8111-111111111111";
 test("IDE fixture bridge allows only exact synthetic read and resume plus safe setup",()=>{
   const q=(method,params={})=>decide({id:1,method,params},A);
@@ -39,4 +39,17 @@ test("official resume metadata is accepted only when it matches the private fixt
     assert(!q({...params,...change}));
   }
   assert.deepEqual(rejectedResumeFields({...params,modelProvider:"openai",sandbox:"workspace-write"},A,fixture),["modelProvider","sandbox"]);
+});
+
+test("fixture resume accepts bounded personality/reasoning settings, not arbitrary config or capability changes",()=>{
+  const q=config=>decide({id:1,method:"thread/resume",params:{threadId:A,personality:"pragmatic",config}},A);
+  assert(q({model_reasoning_effort:"medium",model_reasoning_summary:"auto",features:{plugins:false},mcp_servers:{}}));
+  assert(!q({model_provider:"openai"}));
+  assert(!q({model_providers:{fixture:{base_url:"https://external.example"}}}));
+  assert(!q({features:{plugins:true}}));
+  assert(!q({approval_policy:"on-request"}));
+  assert(!q({sandbox_mode:"danger-full-access"}));
+  assert(!q({mcp_servers:{external:{command:"other"}}}));
+  assert(!q({profile:"production"}));
+  assert.deepEqual(rejectedConfigFields({model_reasoning_effort:"medium",sandbox_mode:"workspace-write",profile:"x"}),["sandbox_mode","profile"]);
 });

@@ -20,6 +20,34 @@ function samePath(value, expected) {
   return normalize(value) === normalize(expected);
 }
 
+const fixtureFeatures = new Set(["plugins","apps","remote_plugin","plugin_sharing","recommended_plugins","code_mode_host","code_mode_host_grpc"]);
+function rejectedConfigFields(config) {
+  if (!config || typeof config !== "object" || Array.isArray(config)) return ["invalid_config_shape"];
+  const rejected = [];
+  for (const [key,value] of Object.entries(config)) {
+    let valid = false;
+    switch(key) {
+      case "model": valid = value === "fixture-model" || value === null; break;
+      case "model_provider": valid = value === "fixture" || value === null; break;
+      case "model_reasoning_effort": valid = [null,"none","minimal","low","medium","high","xhigh","max"].includes(value); break;
+      case "model_reasoning_summary": valid = [null,"none","auto","concise","detailed"].includes(value); break;
+      case "model_verbosity": valid = [null,"low","medium","high"].includes(value); break;
+      case "personality": valid = [null,"none","friendly","pragmatic"].includes(value); break;
+      case "approval_policy": valid = value === "never"; break;
+      case "sandbox_mode": valid = value === "read-only"; break;
+      case "cli_auth_credentials_store": valid = value === "file"; break;
+      case "check_for_update_on_startup": valid = value === false; break;
+      case "mcp_servers": valid = value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0; break;
+      case "features": valid = value && typeof value === "object" && !Array.isArray(value) &&
+        Object.entries(value).every(([name,enabled])=>fixtureFeatures.has(name)&&enabled===false); break;
+      default:
+        if (key.startsWith("features.")) valid = fixtureFeatures.has(key.slice(9)) && value === false;
+    }
+    if(!valid) rejected.push(/^[a-zA-Z0-9_.-]{1,80}$/.test(key)?key:"unknown");
+  }
+  return rejected;
+}
+
 /** Allow only explicit metadata equal to the synthetic fixture. Never
  * silently strip or rewrite actual IDE settings to get a passing test. */
 function rejectedResumeFields(params, fixtureId, fixture = {}) {
@@ -39,7 +67,8 @@ function rejectedResumeFields(params, fixtureId, fixture = {}) {
         case "approvalsReviewer": valid = value === "user"; break;
         case "initialTurnsPage": valid = value && Object.keys(value).length === 3 &&
           value.limit === 5 && value.itemsView === "full" && value.sortDirection === "desc"; break;
-        case "config": valid = value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0; break;
+        case "personality": valid = ["none","friendly","pragmatic"].includes(value); break;
+        case "config": valid = rejectedConfigFields(value).length === 0; break;
       }
     }
     if(!valid) errors.push(/^[a-zA-Z0-9_/-]{1,80}$/.test(key) ? key : "unknown");
@@ -145,7 +174,8 @@ async function main() {
         if (!decide(msg, cfg.fixtureId, cfg)) {
           const method = typeof msg.method === "string" && /^[a-zA-Z0-9_/-]{1,100}$/.test(msg.method) ? msg.method : "unknown";
           record({ kind: "blocked", method, ...(method === "thread/resume" && msg.params && typeof msg.params === "object" ?
-            { rejectedFields: rejectedResumeFields(msg.params,cfg.fixtureId,cfg) } : {}) });
+            { rejectedFields: rejectedResumeFields(msg.params,cfg.fixtureId,cfg),
+              rejectedConfigFields: msg.params.config == null ? [] : rejectedConfigFields(msg.params.config) } : {}) });
           if (typeof msg.id === "string" || Number.isSafeInteger(msg.id)) write({ id: msg.id, error: { code: -32601, message: "Method not allowed in isolated IDE fixture" } });
           return;
         }
@@ -170,7 +200,7 @@ async function main() {
   }
   return failed ? 1 : 0;
 }
-module.exports = { decide, validInvocation, rejectedResumeFields };
+module.exports = { decide, validInvocation, rejectedResumeFields, rejectedConfigFields };
 if (require.main === module) main().then(code => { process.exitCode = code; }).catch(() => {
   process.stderr.write("Isolated IDE adapter failed\n"); process.exitCode = 1;
 });

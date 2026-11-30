@@ -123,6 +123,7 @@ async function run(code,official){
         seenFixtureInList:events.some(e=>e.kind==="response"&&e.exactResult),
         blockedMethods:[...new Set(events.filter(e=>e.kind==="blocked").map(e=>e.method))],
         rejectedResumeFields:[...new Set(events.filter(e=>e.kind==="blocked"&&e.method==="thread/resume").flatMap(e=>e.rejectedFields??[]))],
+        rejectedConfigFields:[...new Set(events.filter(e=>e.kind==="blocked"&&e.method==="thread/resume").flatMap(e=>e.rejectedConfigFields??[]))],
         completionCount:events.filter(e=>e.kind==="completion"&&e.exact&&e.status==="completed").length};
     }catch{}
     report.fixtureModelRequests=model?.state.accepted??0;report.fixtureRejectedRequests=model?.state.rejected??0;
