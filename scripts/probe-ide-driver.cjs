@@ -1,0 +1,57 @@
+"use strict";
+const vscode = require("vscode");
+const fs = require("node:fs");
+const path = require("node:path");
+const assert = require("node:assert/strict");
+const root = path.dirname(__dirname);
+function journal() {
+  try {return fs.readFileSync(path.join(root,"ide-wire.jsonl"),"utf8").trim().split("\n").map(line=>JSON.parse(line));}
+  catch {return [];}
+}
+async function waitFor(fn, timeout=20000) {
+  const until=Date.now()+timeout;
+  while(Date.now()<until){if(fn())return true;await new Promise(r=>setTimeout(r,200));}
+  return false;
+}
+function exactEditor(id) {
+  return vscode.window.tabGroups.all.some(g=>g.tabs.some(tab=>{
+    const input=tab.input;
+    return input instanceof vscode.TabInputCustom && input.viewType==="chatgpt.conversationEditor" &&
+      input.uri.scheme==="openai-codex" && input.uri.authority==="route" && input.uri.path==="/local/"+id;
+  }));
+}
+exports.run=async function(){
+  const result={stage:"start",checks:{}};
+  try{
+    const cfg=JSON.parse(fs.readFileSync(path.join(root,"bridge","fixture.json"),"utf8"));
+    assert.equal(cfg.token,process.env.CAR_IDE_PROBE_TOKEN);
+    assert.equal(vscode.workspace.workspaceFolders[0].uri.fsPath.toLowerCase(),path.join(root,"workspace").toLowerCase());
+    const official=vscode.extensions.getExtension("openai.chatgpt");
+    assert(official && official.extensionPath.toLowerCase().startsWith(path.join(root,"extensions").toLowerCase()+path.sep));
+    assert.equal(vscode.workspace.getConfiguration("chatgpt").get("cliExecutable"),path.join(root,"bridge","fixture-cli.exe"));
+    assert(!vscode.extensions.getExtension("me2yhm.codex-auto-resume"));
+    result.stage="activate";
+    await official.activate();
+    result.checks.officialActivated=official.isActive;
+    result.stage="initialize";
+    result.checks.initialized=await waitFor(()=>journal().some(row=>row.kind==="response" && row.method==="initialize" && row.ok));
+    assert(result.checks.initialized,"Official IDE initialize not observed");
+    result.stage="open_exact_editor";
+    const route=vscode.Uri.file("/local/"+cfg.fixtureId).with({scheme:"openai-codex",authority:"route"});
+    await vscode.commands.executeCommand("vscode.openWith",route,"chatgpt.conversationEditor");
+    result.checks.exactEditor=await waitFor(()=>exactEditor(cfg.fixtureId),8000);
+    result.stage="observe_exact_request";
+    result.checks.exactResponse=await waitFor(()=>journal().some(row=>row.kind==="response" &&
+      ["thread/resume","thread/read","thread/turns/list","thread/subscribe"].includes(row.method) && row.exact && row.ok),20000);
+    fs.writeFileSync(path.join(root,"ide-ready.json"),JSON.stringify(result));
+    if(!result.checks.exactEditor || !result.checks.exactResponse)throw Error("Exact editor subscription not established");
+    result.stage="external_turn_event";
+    result.checks.externalCompletionForwarded=await waitFor(()=>journal().some(row=>row.kind==="completion" && row.exact && row.status==="completed"),20000);
+    result.checks.exactEditorAfter=exactEditor(cfg.fixtureId);
+    assert(result.checks.externalCompletionForwarded && result.checks.exactEditorAfter);
+    result.stage="complete";
+  }catch(e){result.error=e instanceof Error && /^[a-zA-Z /_]{1,100}$/.test(e.message)?e.message:"isolated_test_failed";}
+  finally{fs.writeFileSync(path.join(root,"ide-driver-report.json"),JSON.stringify(result));}
+};
+exports.activate=()=>({});
+exports.deactivate=()=>{};

@@ -432,3 +432,22 @@ IDE/daemon automatically. The next experiment, if pursued, is a
 disposable official-IDE profile with synthetic provider and an explicitly
 isolated transport adapter, followed by end-to-end UI event and context
 checks; otherwise retain the existing fail-closed transport behavior.
+
+## Isolated actual IDE experiment
+
+`scripts/probe-shared-ide.cjs ABSOLUTE_CODE_EXE OFFICIAL_EXTENSION_DIR`
+is a developer-only Windows experiment, not a supported installation
+method. The official package is copied to an isolated extensions dir.
+The official CLI override is development-only per its manifest.
+A fixture-only launcher accepts exactly the observed IDE app-server
+arguments; it does not enable Windows Sandbox Service or Code Mode.
+It translates JSONL to the private WebSocket via the existing test
+codec. The bridge allowlist rejects turn/start, thread/start, login,
+rate-limit calls, arbitrary IDs, provider overrides and server approval
+requests. Only an external test client can submit the fixed two
+synthetic turns. The second is gated on actual official activation,
+initialize, exact custom editor and successful exact thread request.
+The driver verifies forwarded completion and editor presence, not
+rendered Webview content. A sign-in/unsupported-method gate is a partial
+result, not grounds to spoof authentication or disable production
+permissions. No installed extension or production src is modified.

@@ -376,7 +376,8 @@ async function run(binary, withFixtureTurns = false) {
   return report;
 }
 
-module.exports = { isolatedEnvironment, classify, socketEntryPresent };
+module.exports = { isolatedEnvironment, classify, socketEntryPresent,
+  protectFixtureRoot, childProcess, proxy, stop, removeFixture, CONFIG, FIXTURE_INPUT };
 if (require.main === module) {
   if (process.argv.length !== 3 && !(process.argv.length === 4 && process.argv[3] === "--fixture-turns")) {
     console.error("Usage: node scripts/probe-shared-app-server.cjs ABSOLUTE_CODEX_EXECUTABLE [--fixture-turns]");

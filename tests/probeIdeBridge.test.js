@@ -1,0 +1,26 @@
+const test=require("node:test");
+const assert=require("node:assert/strict");
+const {decide,validInvocation}=require("../scripts/probe-ide-bridge.cjs");
+const A="11111111-1111-4111-8111-111111111111";
+test("IDE fixture bridge allows only exact synthetic read and resume plus safe setup",()=>{
+  const q=(method,params={})=>decide({id:1,method,params},A);
+  assert(q("initialize"));
+  assert(q("thread/list"));
+  assert(q("thread/resume",{threadId:A,excludeTurns:true}));
+  assert(q("thread/read",{threadId:A,includeTurns:true}));
+  assert(q("account/read",{refreshToken:false}));
+  assert(!q("thread/resume",{threadId:A,modelProvider:"openai"}));
+  assert(!q("thread/resume",{threadId:A,cwd:"other"}));
+  assert(!q("thread/read",{threadId:"other"}));
+  for(const name of ["turn/start","thread/start","thread/fork","account/login/start","account/rateLimits/read","config/write","item/commandExecution/requestApproval"])
+    assert(!q(name));
+  assert(!q("account/read",{refreshToken:true}));
+  assert(!decide({id:1,result:{approved:true}},A));
+});
+test("IDE fixture launcher accepts only the observed startup invocation",()=>{
+  const args=["-c","features.code_mode_host=true","-c","features.windows_sandbox_service=true","app-server","--analytics-default-enabled"];
+  assert(validInvocation(args));
+  assert(!validInvocation([...args,"--listen","ws://0.0.0.0:8080"]));
+  assert(!validInvocation(["app-server"]));
+  assert(!validInvocation(["login"]));
+});
