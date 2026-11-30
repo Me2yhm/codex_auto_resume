@@ -76,6 +76,15 @@ test("outstanding approvals and unrecognized mutations block evidence until a fr
   b.observeServer({id:5,result:{}});assert.equal(b.capture(A),undefined);
   assert(subscribe(b,7));
 });
+test("unknown scoped mutations and account changes invalidate all previously observed bindings",()=>{
+  const b=open(),s=subscribe(b),other=subscribe(b,3,B);
+  b.observeClient({id:4,method:"future/config/change",params:{threadId:A}});
+  b.observeServer({id:4,result:{}});
+  assert(!b.isCurrent(s));assert(!b.isCurrent(other));
+  const fresh=subscribe(b,5,B);
+  b.observeServer({method:"account/updated",params:{}});
+  assert(!b.isCurrent(fresh));
+});
 test("duplicate request IDs or unknown response identity retire connection permanently",()=>{
   const b=open(),s=subscribe(b);
   b.observeClient({id:3,method:"thread/read",params:{threadId:A}});

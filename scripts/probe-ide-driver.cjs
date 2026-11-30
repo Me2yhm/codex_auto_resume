@@ -65,9 +65,11 @@ exports.run=async function(){
     result.stage="observe_subscription";
     result.checks.exactSubscription=await waitFor(()=>journal().some(row=>row.kind==="response" &&
       ["thread/resume","thread/subscribe"].includes(row.method) && row.exact && row.ok),18000);
+    result.stage="observe_binding";
+    result.checks.bindingObserved=await waitFor(()=>journal().some(row=>row.kind==="binding_observed"&&row.exact),8000);
     fs.writeFileSync(path.join(root,"ide-ready.json"),JSON.stringify(result));
-    if(!result.checks.exactEditor || !result.checks.exactResponse || !result.checks.exactSubscription)
-      throw Error("Exact editor subscription not established");
+    if(!result.checks.exactEditor || !result.checks.exactResponse || !result.checks.exactSubscription || !result.checks.bindingObserved)
+      throw Error("Exact editor subscription or binding not established");
     result.stage="external_turn_event";
     result.checks.externalCompletionForwarded=await waitFor(()=>{
       let expected;
@@ -76,7 +78,11 @@ exports.run=async function(){
         row.exact && row.status==="completed" && row.turnFingerprint===expected.turnFingerprint);
     },20000);
     result.checks.exactEditorAfter=exactEditor(cfg.fixtureId);
-    assert(result.checks.externalCompletionForwarded && result.checks.exactEditorAfter);
+    let expectedTurn;
+    try{expectedTurn=JSON.parse(fs.readFileSync(path.join(root,"expected-external-turn.json"),"utf8"));}catch{}
+    result.checks.priorBindingFenced=Boolean(expectedTurn&&journal().some(row=>row.kind==="completion" &&
+      row.exact&&row.status==="completed"&&row.turnFingerprint===expectedTurn.turnFingerprint&&row.priorBindingFenced));
+    assert(result.checks.externalCompletionForwarded && result.checks.exactEditorAfter && result.checks.priorBindingFenced);
     result.stage="complete";
   }catch(e){result.error=e instanceof Error && /^[a-zA-Z /_]{1,100}$/.test(e.message)?e.message:"isolated_test_failed";}
   finally{fs.writeFileSync(path.join(root,"ide-driver-report.json"),JSON.stringify(result));}

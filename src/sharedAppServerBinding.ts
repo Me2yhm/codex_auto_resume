@@ -118,15 +118,18 @@ export class SharedAppServerBinding {
       } catch { this.close(); }
       return;
     }
-    if (READ_ONLY.has(msg.method) || (msg.method === "account/read" && params.refreshToken !== true)) {
+    if (READ_ONLY.has(msg.method) || (msg.method === "account/read" && [undefined,null,false].includes(params.refreshToken as undefined | null | false))) {
       this.pending.set(msg.id, { kind: "read", serial });
       return;
     }
     // Mutating and unrecognized requests cannot preserve an old proof.
     // A new successful resume is required after such a request. Never
     // interpret an unknown RPC as a read merely because its name ends in /read.
-    if (target) this.invalidateThread(target);
-    else this.invalidateAll();
+    if (target && (END_SUBSCRIPTION.has(msg.method) || ["turn/start", "turn/steer", "turn/interrupt", "turn/addUserMessage"].includes(msg.method))) {
+      this.invalidateThread(target);
+    } else {
+      this.invalidateAll();
+    }
     this.pending.set(msg.id, { kind: "other", threadId: target, serial });
   }
 

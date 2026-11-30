@@ -42,6 +42,7 @@ async function run(code,official){
     const bridge=path.join(root,"bridge"),probeDir=path.join(root,"probe");
     for(const name of ["probe-ide-bridge.cjs","probe-websocket.cjs","probe-shared-app-server.cjs","probe-fixture-model.cjs","probe-ide-launcher.cs"])
       fs.copyFileSync(path.join(__dirname,name),path.join(bridge,name));
+    fs.copyFileSync(path.resolve(__dirname,"../dist/sharedAppServerBinding.js"),path.join(bridge,"sharedAppServerBinding.js"));
     fs.copyFileSync(path.join(__dirname,"probe-ide-driver.cjs"),path.join(probeDir,"extension.js"));
     json(path.join(probeDir,"package.json"),{name:"car-ide-probe",publisher:"local-test",version:"0.0.1",engines:{vscode:"^1.100.0"},main:"./extension.js",activationEvents:[]});
     // Also register the probe in the isolated extension directory for VS Code
@@ -81,6 +82,7 @@ async function run(code,official){
     const relative=path.relative(env.CODEX_HOME,rolloutPath);
     assert(relative&&!relative.startsWith("..")&&!path.isAbsolute(relative),"Fixture rollout outside isolated home");
     json(path.join(bridge,"fixture.json"),{token,binary,socket,env,fixtureId:id,
+      serverInstance:crypto.randomUUID(),windowInstance:crypto.randomUUID(),
       workspace:path.join(root,"workspace"),rolloutPath});
     report.stage="launch_official_host";
     ide=childProcess(code,["--user-data-dir",path.join(root,"user-data"),"--extensions-dir",extensions,
@@ -92,7 +94,20 @@ async function run(code,official){
     report.driver=observed;
     report.stage="external_turn_gate";
     if(observed?.checks?.officialActivated&&observed?.checks?.initialized&&observed?.checks?.exactEditor&&
-        observed?.checks?.exactResponse&&observed?.checks?.exactSubscription){
+        observed?.checks?.exactResponse&&observed?.checks?.exactSubscription&&observed?.checks?.bindingObserved){
+      // Fresh challenge on the actual IDE bridge connection. This is
+      // synthetic experiment evidence, NOT an atomic production dispatch
+      // lock across different clients.
+      const nonce=crypto.randomUUID();
+      json(path.join(root,"binding-challenge.json"),{nonce});
+      const liveBinding=await until(()=>{
+        try{
+          const events=fs.readFileSync(path.join(root,"ide-wire.jsonl"),"utf8").trim().split("\n").map(line=>JSON.parse(line));
+          return events.find(e=>e.kind==="binding_check"&&e.nonce===nonce);
+        }catch{return undefined;}
+      },5000);
+      report.checks.liveBindingChallenge=liveBinding?.current===true;
+      assert(report.checks.liveBindingChallenge,"Fresh IDE binding challenge failed");
       const second=(await a.request("turn/start",{threadId:id,input:FIXTURE_INPUT})).turn.id;
       json(path.join(root,"expected-external-turn.json"),{turnFingerprint:crypto.createHash("sha256").update(second).digest("hex").slice(0,24)});
       await a.waitCompleted(second);
@@ -101,8 +116,10 @@ async function run(code,official){
       assert(report.checks.sameTwoTurnHistory);
       report.driver=await until(()=>read(path.join(root,"ide-driver-report.json")),25000)||observed;
       report.checks.externalCompletionAtOfficialBridge=Boolean(report.driver.checks?.externalCompletionForwarded);
+      report.checks.priorBindingFenced=Boolean(report.driver.checks?.priorBindingFenced);
     }
-    report.result=report.checks.sameTwoTurnHistory&&report.checks.externalCompletionAtOfficialBridge&&report.driver?.stage==="complete"?"PASS":"PARTIAL";
+    report.result=report.checks.liveBindingChallenge&&report.checks.sameTwoTurnHistory&&report.checks.externalCompletionAtOfficialBridge&&
+      report.checks.priorBindingFenced&&report.driver?.stage==="complete"?"PASS":"PARTIAL";
     report.stage="complete";
     // Test driver exits VS Code; wait briefly before scoped cleanup.
     await until(()=>ide.exited,5000);

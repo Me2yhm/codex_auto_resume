@@ -120,6 +120,12 @@ async function main() {
   assert.equal(cfg.env.CODEX_HOME, path.join(root, "codex"));
   assert.equal(cfg.env.HOME, path.join(root, "home"));
   assert(/^[0-9a-f-]{36}$/i.test(cfg.fixtureId));
+  // Load the compiled production-side primitive only inside this fixture.
+  // These generation IDs are allocated by the same test runner that
+  // created the private socket and disposable VS Code process.
+  const { SharedAppServerBinding } = require("./sharedAppServerBinding.js");
+  const binding = new SharedAppServerBinding(cfg.serverInstance,cfg.windowInstance);
+  let checkedLease, challengeTimer, checkedChallenge;
   const journal = path.join(root, "ide-wire.jsonl");
   let count = 0;
   function record(row) {
@@ -134,13 +140,28 @@ async function main() {
   const write = message => process.stdout.write(JSON.stringify(message) + "\n");
   function finish(error) {
     if (error) failed = true;
+    binding.close();
     resolveDone();
+  }
+  function checkBindingChallenge() {
+    try {
+      const challenge=JSON.parse(fs.readFileSync(path.join(root,"binding-challenge.json"),"utf8"));
+      if(typeof challenge.nonce!=="string" || !/^[0-9a-f-]{36}$/i.test(challenge.nonce) ||
+        challenge.nonce===checkedChallenge) return;
+      checkedChallenge=challenge.nonce;
+      checkedLease=binding.capture(cfg.fixtureId);
+      record({kind:"binding_check",nonce:challenge.nonce,current:Boolean(checkedLease&&binding.isCurrent(checkedLease))});
+    }catch(error) {
+      if(error.code==="ENOENT" || error instanceof SyntaxError) return;
+      finish(true);
+    }
   }
   socket = createProbeWebSocket(proc.child.stdout, proc.child.stdin, {
     timeoutMs: 12000,
     onError: () => finish(true),
     onMessage(line) {
       const msg = JSON.parse(line);
+      binding.observeServer(msg);
       if (msg.method && msg.id !== undefined) {
         record({ kind: "unexpected_server_request" }); finish(true); return;
       }
@@ -156,12 +177,16 @@ async function main() {
         record({ kind: "response", method: meta.method, exact: meta.exact,
           exactResult: Boolean(exactResult), ok: !msg.error && Object.hasOwn(msg, "result") });
         write(msg);
+        if(meta.method==="thread/resume"&&meta.exact&&exactResult&&binding.capture(cfg.fixtureId)) {
+          record({kind:"binding_observed",exact:true});
+        }
         return;
       }
       if (typeof msg.method !== "string") { finish(true); return; }
       if (msg.params?.threadId && msg.params.threadId !== cfg.fixtureId) { finish(true); return; }
       if (msg.method === "turn/completed") record({ kind: "completion", exact: msg.params?.threadId === cfg.fixtureId,
         status: msg.params?.turn?.status === "completed" ? "completed" : "other",
+        priorBindingFenced: Boolean(checkedLease&&!binding.isCurrent(checkedLease)),
         turnFingerprint: typeof msg.params?.turn?.id === "string" ?
           crypto.createHash("sha256").update(msg.params.turn.id).digest("hex").slice(0,24) : null });
       write(msg);
@@ -175,6 +200,7 @@ async function main() {
   try {
     await socket.ready;
     record({ kind: "connected" });
+    challengeTimer=setInterval(checkBindingChallenge,100);
     rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
     rl.on("line", line => {
       try {
@@ -193,6 +219,7 @@ async function main() {
           pending.set(msg.id, { method: msg.method, exact: msg.params?.threadId === cfg.fixtureId });
         }
         record({ kind: "request", method: msg.method, exact: msg.params?.threadId === cfg.fixtureId });
+        binding.observeClient(msg);
         socket.send(JSON.stringify(msg));
       } catch { finish(true); }
     });
@@ -201,6 +228,8 @@ async function main() {
     rl.resume();
     await done;
   } finally {
+    if(challengeTimer)clearInterval(challengeTimer);
+    binding.close();
     rl?.close();
     process.stdin.pause();
     socket.dispose();
