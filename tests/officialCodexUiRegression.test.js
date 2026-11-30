@@ -235,7 +235,7 @@ test("the Auto Resume IPC observer declines requests to own conversations", asyn
 
 test("ambiguous protocol versions fail closed before any IPC request", async (t) => {
   const h = await transport(t, { bundleSource: '({"thread-owner-discovery":1,"thread-follower-start-turn":2,"nested":{"thread-follower-start-turn":3}})' });
-  await assert.rejects(finishWithFakeTime(t, h.official.sendTurnThroughOfficialCodexUi(THREAD_ID, PROMPT, h.output, "auto-resume")), /Ambiguous Codex UI IPC versions/);
+  await assert.rejects(finishWithFakeTime(t, h.official.sendTurnThroughOfficialCodexUi(THREAD_ID, PROMPT, h.output, "auto-resume")), /transport unavailable before submission \(protocol\)/);
   assert.equal(h.frames.length, 0);
   assert.equal(h.sockets.length, 0);
 });
@@ -376,3 +376,23 @@ test("unknown owner protocol is reported even with no exact editor targets",asyn
   assert.deepEqual(await unsupported.ipc.probeCodexUiOwners([]),{status:"protocol_unavailable",rows:[]});
   assert.equal(unsupported.sockets.length,0);
 });
+
+const {OfficialUiPreSendUnavailable}=require("../dist/officialUiTransportError");
+
+for (const method of ["sendTurnThroughOfficialCodexUi","trySendTurnThroughExistingOfficialOwner"]) {
+  test(method+" distinguishes unsupported protocol from definitive no owner",async t=>{
+    const h=await transport(t,{bundleSource:'({"unrelated":1})'});
+    await assert.rejects(h.official[method](THREAD_ID,PROMPT,h.output,"transport-test"),error=>
+      error instanceof OfficialUiPreSendUnavailable && error.stage==="protocol");
+    assert.equal(h.frames.length,0);
+    assert.equal(h.sockets.length,0);
+    assert.equal(h.vscode.executedCommands.length,0);
+  });
+  test(method+" distinguishes an owner query failure from no owner",async t=>{
+    const h=await transport(t,{owners:[],discoveryError:"SECRET_UPSTREAM_ERROR"});
+    await assert.rejects(finishWithFakeTime(t,h.official[method](THREAD_ID,PROMPT,h.output,"transport-test")),error=>
+      error instanceof OfficialUiPreSendUnavailable && error.stage==="owner_discovery" && !error.message.includes("SECRET"));
+    assert.equal(h.frames.filter(x=>x.method==="thread-follower-start-turn").length,0);
+    assert.equal(h.sockets[0].destroyed,true);
+  });
+}

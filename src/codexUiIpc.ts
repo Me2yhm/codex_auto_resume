@@ -90,7 +90,9 @@ function extractMethodVersion(source: string, method: string): number {
   if (versions.size > 1) {
     throw new Error(`Ambiguous Codex UI IPC versions for ${method}: ${[...versions].join(", ")}`);
   }
-  return [...versions][0];
+  const version = [...versions][0];
+  if (!Number.isSafeInteger(version) || version < 0) throw new Error("Invalid Codex UI IPC method version.");
+  return version;
 }
 
 export function resolveCodexUiIpcSocketPath(): string {
@@ -164,7 +166,7 @@ export class CodexUiIpcClient implements vscode.Disposable {
     );
     const result = asRecord(initialized.result);
     const assigned = typeof result?.clientId === "string" ? result.clientId : undefined;
-    if (!assigned || (this.readOnly && (assigned.length > 256 || !assigned.trim()))) {
+    if (!assigned || assigned.length > 256 || !assigned.trim() || assigned === INITIALIZING_CLIENT_ID) {
       throw new Error("Codex UI IPC initialize response did not include a valid clientId.");
     }
     this.clientId = assigned;
@@ -180,8 +182,11 @@ export class CodexUiIpcClient implements vscode.Disposable {
         { hostId: "local", conversationId: threadId },
       );
       const owner = response.handledByClientId;
-      if (this.readOnly && (typeof owner !== "string" || !owner.trim() || owner.length > 256 ||
-          owner === this.clientId || owner === INITIALIZING_CLIENT_ID)) {
+      // A success response without an independent handler is malformed,
+      // NOT the definitive no-client-found response. This distinction is
+      // particularly important for the dedicated Primer writer fallback.
+      if (typeof owner !== "string" || !owner.trim() || owner.length > 256 ||
+          owner === this.clientId || owner === INITIALIZING_CLIENT_ID) {
         throw new Error("Codex UI IPC owner response did not contain a valid independent owner.");
       }
       if (owner) this.output.appendLine(`[ui-ipc] owner for ${threadId}: ${owner}`);
@@ -343,9 +348,9 @@ export class CodexUiIpcClient implements vscode.Disposable {
     clearTimeout(pending.timer);
     this.pending.delete(record.requestId);
     const response = record as unknown as IpcResponse;
-    if (this.readOnly && (!["success", "error"].includes(response.resultType) ||
-        (response.method !== undefined && response.method !== pending.method))) {
-      pending.reject(new Error("Invalid Codex UI IPC response for read-only request."));
+    if (!["success", "error"].includes(response.resultType) ||
+        (response.method !== undefined && response.method !== pending.method)) {
+      pending.reject(new Error("Invalid Codex UI IPC response for request."));
       return;
     }
     if (response.resultType === "error") {

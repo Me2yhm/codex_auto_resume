@@ -1,10 +1,20 @@
 import * as vscode from "vscode";
+import { OfficialUiPreSendUnavailable } from "./officialUiTransportError";
 import {
   CodexTurnStartOverrides,
   CodexUiIpcClient,
   CodexUiIpcRequestError,
   readCodexUiIpcVersions,
 } from "./codexUiIpc";
+
+/** Read protocol metadata before surfacing or opening a connection. */
+function requireVersions(output: vscode.OutputChannel): ReturnType<typeof readCodexUiIpcVersions> {
+  try {
+    return readCodexUiIpcVersions(output);
+  } catch {
+    throw new OfficialUiPreSendUnavailable("protocol");
+  }
+}
 
 export async function sendTurnThroughOfficialCodexUi(
   threadId: string,
@@ -14,29 +24,38 @@ export async function sendTurnThroughOfficialCodexUi(
   overrides: CodexTurnStartOverrides = {},
   beforeStartTurn?: () => Promise<void>,
 ): Promise<boolean> {
-  const versions = readCodexUiIpcVersions(output);
+  const versions = requireVersions(output);
   assertAttachmentProtocol(versions, overrides);
-  await surfaceOfficialCodexThread(threadId, output, logPrefix);
+  try {
+    await surfaceOfficialCodexThread(threadId, output, logPrefix);
+  } catch {
+    throw new OfficialUiPreSendUnavailable("surface");
+  }
 
   const ipc = new CodexUiIpcClient(output);
   try {
-    await ipc.connect();
     let ownerClientId: string | undefined;
-    for (let attempt = 1; attempt <= 5; attempt += 1) {
-      ownerClientId = await ipc.discoverOwner(threadId, versions.ownerDiscovery);
-      output.appendLine(`[${logPrefix}] owner discovery ${attempt}/5: ${ownerClientId ?? "<none>"}`);
-      if (ownerClientId) break;
-      await delay(1_000);
+    try {
+      await ipc.connect();
+      for (let attempt = 1; attempt <= 5; attempt += 1) {
+        ownerClientId = await ipc.discoverOwner(threadId, versions.ownerDiscovery);
+        output.appendLine(`[${logPrefix}] owner discovery ${attempt}/5: ${ownerClientId ?? "<none>"}`);
+        if (ownerClientId) break;
+        await delay(1_000);
+      }
+    } catch {
+      throw new OfficialUiPreSendUnavailable("owner_discovery");
     }
     if (!ownerClientId) return false;
     await beforeStartTurn?.();
+    // This is the dispatch boundary. Do NOT convert errors at or after it
+    // into known-unsent failures.
     await ipc.startTurn(threadId, prompt, versions, ownerClientId, overrides);
     return true;
   } finally {
     ipc.dispose();
   }
 }
-
 
 export async function trySendTurnThroughExistingOfficialOwner(
   threadId: string,
@@ -46,31 +65,24 @@ export async function trySendTurnThroughExistingOfficialOwner(
   overrides: CodexTurnStartOverrides = {},
   beforeStartTurn?: () => Promise<void>,
 ): Promise<boolean> {
-  let ownerClientId: string | undefined;
-  let ipc: CodexUiIpcClient | undefined;
-
+  const versions = requireVersions(output);
+  assertAttachmentProtocol(versions, overrides);
+  const ipc = new CodexUiIpcClient(output);
   try {
-    const versions = readCodexUiIpcVersions(output);
-    assertAttachmentProtocol(versions, overrides);
-    ipc = new CodexUiIpcClient(output);
-    await ipc.connect();
-    ownerClientId = await ipc.discoverOwner(threadId, versions.ownerDiscovery);
-    output.appendLine(
-      `[${logPrefix}] silent owner discovery: ${ownerClientId ?? "<none>"}`,
-    );
+    let ownerClientId: string | undefined;
+    try {
+      await ipc.connect();
+      ownerClientId = await ipc.discoverOwner(threadId, versions.ownerDiscovery);
+    } catch {
+      throw new OfficialUiPreSendUnavailable("owner_discovery");
+    }
+    output.appendLine(`[${logPrefix}] silent owner discovery: ${ownerClientId ?? "<none>"}`);
     if (!ownerClientId) return false;
     await beforeStartTurn?.();
     await ipc.startTurn(threadId, prompt, versions, ownerClientId, overrides);
     return true;
-  } catch (error) {
-    if (ownerClientId || (error instanceof CodexUiIpcRequestError &&
-        ["pasted-text-attachments-unsupported", "invalid-pasted-text-attachment"].includes(error.code))) throw error;
-    output.appendLine(
-      `[${logPrefix}] silent owner discovery unavailable: ${(error as Error).message}; no UI turn was submitted`,
-    );
-    return false;
   } finally {
-    ipc?.dispose();
+    ipc.dispose();
   }
 }
 

@@ -497,3 +497,31 @@ test("a newer quota interruption on the same tracked conversation survives compl
   assert.equal(h.state().resumeTurnId, undefined);
   assert.equal(h.sends.length, 0);
 });
+
+const { OfficialUiPreSendUnavailable } = require("../dist/officialUiTransportError");
+
+test("official protocol unavailable retains exact recovery, clears known-unsent intent, and requires fresh quota after retry delay",async t=>{
+  let compatible=false;
+  const h=setup(t,{send:async()=>{if(!compatible)throw new OfficialUiPreSendUnavailable("protocol");return true;}});
+  await h.tick();
+  h.advance(10_000);
+  await h.tick();
+  assert.equal(h.sends.length,1);
+  assert.equal(h.state().dispatchPending,undefined);
+  assert.equal(h.state().interruptedTurnId,ORIGINAL_TURN_ID);
+  assert.equal(h.state().replayAttempts,undefined);
+  assert.match(h.vscode.statusBars[0].text,/UI Unavailable/);
+  await h.controller.showStatus();
+  assert.ok(h.vscode.messages.at(-1).message.includes("official UI transport unavailable"));
+  compatible=true;
+  h.advance(119_999);
+  await h.tick();
+  assert.equal(h.sends.length,1);
+  h.advance(1);
+  await h.tick();
+  assert.equal(h.sends.length,1);
+  h.advance(10_000);
+  await h.tick();
+  assert.equal(h.sends.length,2);
+  assert.ok(h.state().dispatchPending);
+});

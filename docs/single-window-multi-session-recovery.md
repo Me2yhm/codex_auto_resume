@@ -296,3 +296,29 @@ been removed. Do not infer a protocol version from another release or
 treat protocol_unavailable as no_owner. A blank probe with zero exact
 editor targets now checks the bundle protocol offline without opening
 a socket. The live Local/Remote owner mapping remains unverified.
+
+## New official version compatibility review
+
+On Windows 26.1120.50957, the main bundle contained no old owner/start
+method strings or legacy pipe path. Its conversation manager construction
+contained `ipcBridge:null`, and 32 targeted runtime/conversation Webview
+assets also did not expose the old method literals. The legacy named pipe
+was absent in a metadata-only snapshot. These are bounded static/runtime
+observations, not proof of a complete architecture or a supported
+replacement API. The VS Code chat session item provider seen in the bundle
+is a provider-side registration interface, not an external exact-session
+submit API. No undocumented alternative was invoked.
+
+A failed protocol, surface or owner lookup before startTurn now raises
+a typed known-unsent error. Only an explicit no-client-found result is
+a definitive no-owner result; malformed success responses fail closed.
+Work recovery releases only its own known-unsent dispatch claim, retains
+the exact interruption and replay plan, exposes UI Unavailable, and
+backs off for two minutes before fresh quota confirmation. Once startTurn
+has been invoked, errors remain ambiguous. A reused Primer may use its
+dedicated direct writer only after a definitive no-owner result; transport
+unavailability clears the unsent intent and defers. A new dedicated Primer
+creation path is unchanged. This prevents a protocol incompatibility from
+creating false in-flight claims or treating unknown ownership as absence.
+No guessed protocol, direct work writer or generic chat submit fallback
+was added. Live support for the new official version remains a release gate.

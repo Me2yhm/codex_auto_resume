@@ -248,3 +248,47 @@ test("Primer cancels and clears unsent intent when work arms during official own
   assert.equal(primer.requests.some(({ method }) => method === "turn/start"), false);
   assert.equal((await readQuotaPrimerSendJournal(root)).journal.pending, undefined);
 });
+
+const { OfficialUiPreSendUnavailable } = require("../dist/officialUiTransportError");
+
+test("a reused Primer with unavailable owner protocol clears unsent journal and never opens a direct writer",async t=>{
+  let now=NOW;
+  t.mock.method(Date,"now",()=>now);
+  const duration=300*60_000;
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),"codex-primer-unknown-owner-"));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  let ownerChecks=0;
+  const h=createControllerHarness({
+    modulePath:path.resolve(__dirname,"../dist/quotaPrimerController.js"),exportName:"QuotaPrimerController",
+    realCoordination:true,globalStoragePath:root,
+    globalValues:{"codexAutoResume.quotaPrimer.state":{
+      threadId:"dedicated-primer",primary:{trackedResetAtMs:NOW-120_000,
+        probeObservedAtMs:NOW-60_000,probeResetAtMs:NOW-60_000+duration}
+    }},
+    configuration:{"codexAutoResume.quotaPrimer.enabled":true,"codexAutoResume.quotaPrimer.jitterSeconds":0},
+    mocks:{"./officialCodexUi":{
+      trySendTurnThroughExistingOfficialOwner:async()=>{ownerChecks++;throw new OfficialUiPreSendUnavailable("protocol");},
+      sendTurnThroughOfficialCodexUi:async()=>{assert.fail("must not mount unknown owner");}
+    }},
+    request(method){
+      if(method==="account/rateLimits/read")return {ordinaryUsageAllowed:true,rateLimits:{
+        primary:{usedPercent:0,windowDurationMins:300,resetsAt:(now+duration)/1000},secondary:null,rateLimitReachedType:null}};
+      if(method==="thread/list")return {data:[],nextCursor:null};
+      if(method==="model/list")return {data:[{id:"luna",model:"luna",displayName:"Luna",hidden:false,
+        isDefault:true,defaultReasoningEffort:"minimal",supportedReasoningEfforts:[{reasoningEffort:"minimal"}]}]};
+      if(method==="thread/turns/list")return {data:[{...ORIGINAL,id:"previous-primer",status:"completed"}],nextCursor:null};
+      throw Error("Unexpected "+method);
+    }
+  });
+  t.after(h.dispose);
+  h.controller.waitForMotionSample=async observed=>{now=observed+15000};
+  await h.tick();
+  assert.equal(ownerChecks,1);
+  const journal=await readQuotaPrimerSendJournal(root);
+  assert.equal(journal.status,"ready");
+  assert.equal(journal.journal.pending,undefined);
+  assert.equal(h.context.globalState.get("codexAutoResume.quotaPrimer.state").pendingConfirmation,undefined);
+  assert.ok(h.logs.some(line=>line.includes("cannot prove a reused Primer thread has no owner")));
+  assert.equal(h.clients.length,1);
+  assert.ok(!h.requests.some(x=>["thread/resume","thread/start","turn/start"].includes(x.method)));
+});

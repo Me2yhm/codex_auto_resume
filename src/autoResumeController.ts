@@ -21,6 +21,7 @@ import { claimWorkResume, readWorkResumeDispatch } from "./workRecoveryDispatch"
 import { CodexRpcClient } from "./codexRpcClient";
 import { resolveCodexExecutable } from "./codexLocator";
 import { sendTurnThroughOfficialCodexUi, trySendTurnThroughExistingOfficialOwner } from "./officialCodexUi";
+import { OfficialUiPreSendUnavailable } from "./officialUiTransportError";
 import { CodexUiIpcRequestError, OWNER_PROBE_MAX_TARGETS, probeCodexUiOwners, type CodexTurnStartOverrides } from "./codexUiIpc";
 import { QUOTA_PRIMER_STATE_KEY, QuotaPrimerState } from "./quotaPrimerState";
 import { addTextToOfficialCodexThread, tryNativeChatSubmit } from "./officialCodexBridge";
@@ -50,6 +51,7 @@ interface RecoveryDecisionRecord {
 const RESUME_OBSERVATION_POLL_MS = 1_000;
 const AVAILABILITY_CONFIRMATION_MS = 10_000;
 const AVAILABILITY_CONFIRMATION_TIMEOUT_MS = 30_000;
+const UI_TRANSPORT_RETRY_MS = 120_000;
 
 interface RateLimitReadResult {
   ok: boolean;
@@ -76,6 +78,7 @@ export class AutoResumeController implements vscode.Disposable {
   private tickEpoch?: number;
   private availabilityCandidate?: { threadId: string; armedAtMs: number; observedAtMs: number; evidence?: string };
   private lastObservation?: string;
+  private uiTransportBlock?: { stage: OfficialUiPreSendUnavailable["stage"]; retryAtMs: number };
   private lastUnconfirmedLegacyThread?: string;
   private lastResumeObservation?: string;
   private lastThreadSelectionDiagnostic?: string;
@@ -208,6 +211,12 @@ export class AutoResumeController implements vscode.Disposable {
         : "Run Review Recovery Input if the saved input is eligible.";
       void vscode.window.showWarningMessage(
         `Codex Auto Resume saved the recovery target ${armed.threadId}, but input handling needs review (${reason}). ${detail} No continuation will be sent while evidence is unresolved.${suffix}`,
+      );
+      return;
+    }
+    if (this.uiTransportBlock) {
+      void vscode.window.showWarningMessage(
+        `Codex Auto Resume preserved thread ${armed.threadId}; official UI transport unavailable (${this.uiTransportBlock.stage}). No continuation was sent by the failed transport attempt. Run Inspect IPC Owners (Read-Only). A later retry requires fresh quota confirmation.${suffix}`,
       );
       return;
     }
@@ -1713,6 +1722,10 @@ export class AutoResumeController implements vscode.Disposable {
       return;
     }
 
+    if (this.uiTransportBlock && Date.now() < this.uiTransportBlock.retryAtMs) {
+      this.availabilityCandidate = undefined;
+      return;
+    }
     if (!this.observeQuotaConfirmation(armed)) return;
     this.availabilityCandidate = undefined;
     if (!this.canMonitor() || this.armed()?.threadId !== armed.threadId ||
@@ -1783,6 +1796,7 @@ export class AutoResumeController implements vscode.Disposable {
     this.lastUnconfirmedLegacyThread = undefined;
     if (!this.canMonitor() || this.armed()?.armedAtMs !== armed.armedAtMs ||
         this.armed()?.threadId !== armed.threadId || !this.hasRecoveryWindowEvidence(armed)) return;
+    if (this.uiTransportBlock && Date.now() < this.uiTransportBlock.retryAtMs) return;
     const claim = await claimWorkResume(this.context.globalStorageUri.fsPath, {
       threadId: armed.threadId, beforeTurnId: before.id, sentAtMs: Date.now(),
     });
@@ -1871,6 +1885,19 @@ export class AutoResumeController implements vscode.Disposable {
         }
       }, uiOverrides, armed.windowScoped === true);
     } catch (error) {
+      if (error instanceof OfficialUiPreSendUnavailable) {
+        // Only the transport helper can establish this boundary. Preserve
+        // the exact interruption and input approval; release only this
+        // definitely-unsent claim, never an existing or ambiguous dispatch.
+        await claim.releaseUnsent();
+        this.availabilityCandidate = undefined;
+        this.uiTransportBlock = { stage: error.stage, retryAtMs: Date.now() + UI_TRANSPORT_RETRY_MS };
+        if (this.canMonitor() && this.armed()?.dispatchPending?.hostClaimToken === claim.record.token) {
+          await this.saveArmed({ ...pending, replayAttempts: armed.replayAttempts, dispatchPending: undefined });
+        }
+        this.output.appendLine(`[auto-resume] ${error.message} Recovery retained; retry after fresh quota confirmation.`);
+        return;
+      }
       // Unsupported/invalid attachment metadata is rejected before the IPC
       // start-turn request; release only this definitely-unsent claim and keep
       // the saved input for manual handling instead of retrying every poll.
@@ -1904,6 +1931,7 @@ export class AutoResumeController implements vscode.Disposable {
       this.output.appendLine(`[auto-resume] cancelled unsent continuation for ${armed.threadId}: ${error.message}; no duplicate will be submitted without fresh confirmation`);
       return;
     }
+    this.uiTransportBlock = undefined;
     if (!sent) {
       await claim.releaseUnsent();
       if (this.canMonitor() && this.armed()?.dispatchPending?.hostClaimToken === claim.record.token &&
@@ -2623,6 +2651,11 @@ export class AutoResumeController implements vscode.Disposable {
         ? `TXT attachment could not be safely replayed (${armed.recoveryPlan.reason}). Click to inspect; Review cannot bypass integrity checks.`
         : `Recovery is retained, not sent: ${armed.recoveryPlan.reason}. Click to review.`;
       this.statusBar.command = blocked ? "codexAutoResume.inspectRecoveryInput" : "codexAutoResume.reviewRecoveryInput";
+      return;
+    }
+    if (this.uiTransportBlock) {
+      this.statusBar.text = "$(warning) Codex Resume: UI Unavailable";
+      this.statusBar.tooltip = `Official UI transport unavailable (${this.uiTransportBlock.stage}); recovery retained. Run Inspect IPC Owners (Read-Only).`;
       return;
     }
     this.statusBar.text = queued ? `$(clock) Codex Resume: Armed (+${queued})` : this.availabilityCandidate
