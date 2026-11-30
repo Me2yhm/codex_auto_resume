@@ -42,7 +42,8 @@ async function run(code,official){
     const bridge=path.join(root,"bridge"),probeDir=path.join(root,"probe");
     for(const name of ["probe-ide-bridge.cjs","probe-websocket.cjs","probe-shared-app-server.cjs","probe-fixture-model.cjs","probe-ide-launcher.cs"])
       fs.copyFileSync(path.join(__dirname,name),path.join(bridge,name));
-    fs.copyFileSync(path.resolve(__dirname,"../dist/sharedAppServerBinding.js"),path.join(bridge,"sharedAppServerBinding.js"));
+    for(const name of ["sharedAppServerBinding.js","sharedTurnAttempt.js"])
+      fs.copyFileSync(path.resolve(__dirname,"../dist",name),path.join(bridge,name));
     fs.copyFileSync(path.join(__dirname,"probe-ide-driver.cjs"),path.join(probeDir,"extension.js"));
     json(path.join(probeDir,"package.json"),{name:"car-ide-probe",publisher:"local-test",version:"0.0.1",engines:{vscode:"^1.100.0"},main:"./extension.js",activationEvents:[]});
     // Also register the probe in the isolated extension directory for VS Code
@@ -82,7 +83,7 @@ async function run(code,official){
     const relative=path.relative(env.CODEX_HOME,rolloutPath);
     assert(relative&&!relative.startsWith("..")&&!path.isAbsolute(relative),"Fixture rollout outside isolated home");
     json(path.join(bridge,"fixture.json"),{token,binary,socket,env,fixtureId:id,
-      serverInstance:crypto.randomUUID(),windowInstance:crypto.randomUUID(),
+      serverInstance:crypto.randomUUID(),windowInstance:crypto.randomUUID(),beforeTurnId:first,
       workspace:path.join(root,"workspace"),rolloutPath});
     report.stage="launch_official_host";
     ide=childProcess(code,["--user-data-dir",path.join(root,"user-data"),"--extensions-dir",extensions,
@@ -95,20 +96,21 @@ async function run(code,official){
     report.stage="external_turn_gate";
     if(observed?.checks?.officialActivated&&observed?.checks?.initialized&&observed?.checks?.exactEditor&&
         observed?.checks?.exactResponse&&observed?.checks?.exactSubscription&&observed?.checks?.bindingObserved){
-      // Fresh challenge on the actual IDE bridge connection. This is
-      // synthetic experiment evidence, NOT an atomic production dispatch
-      // lock across different clients.
+      // The actual binding and guarded submission live in the same
+      // bridge process. The challenge contains no prompt, thread ID,
+      // endpoint or policy override and is accepted once.
       const nonce=crypto.randomUUID();
-      json(path.join(root,"binding-challenge.json"),{nonce});
-      const liveBinding=await until(()=>{
-        try{
-          const events=fs.readFileSync(path.join(root,"ide-wire.jsonl"),"utf8").trim().split("\n").map(line=>JSON.parse(line));
-          return events.find(e=>e.kind==="binding_check"&&e.nonce===nonce);
-        }catch{return undefined;}
-      },5000);
-      report.checks.liveBindingChallenge=liveBinding?.current===true;
-      assert(report.checks.liveBindingChallenge,"Fresh IDE binding challenge failed");
-      const second=(await a.request("turn/start",{threadId:id,input:FIXTURE_INPUT})).turn.id;
+      json(path.join(root,"binding-challenge.json"),{nonce,mode:"guarded_fixture"});
+      const guarded=await until(()=>read(path.join(root,"guarded-submit-result.json")),30000);
+      assert(guarded?.nonce===nonce,"Guarded fixture result unavailable");
+      report.guardedOutcome=guarded.outcome?.status??"unknown";
+      report.guardedReason=guarded.outcome?.reason??null;
+      report.requests.push(...guarded.requests);
+      report.checks.guardedSubmission=guarded.outcome?.status==="accepted";
+      const events=fs.readFileSync(path.join(root,"ide-wire.jsonl"),"utf8").trim().split("\n").map(line=>JSON.parse(line));
+      report.checks.liveBindingChallenge=events.some(e=>e.kind==="binding_check"&&e.nonce===nonce&&e.current);
+      assert(report.checks.liveBindingChallenge&&report.checks.guardedSubmission,"Guarded fixture submission not accepted");
+      const second=guarded.outcome.turnId;
       json(path.join(root,"expected-external-turn.json"),{turnFingerprint:crypto.createHash("sha256").update(second).digest("hex").slice(0,24)});
       await a.waitCompleted(second);
       const history=await a.request("thread/read",{threadId:id,includeTurns:true});
@@ -118,8 +120,8 @@ async function run(code,official){
       report.checks.externalCompletionAtOfficialBridge=Boolean(report.driver.checks?.externalCompletionForwarded);
       report.checks.priorBindingFenced=Boolean(report.driver.checks?.priorBindingFenced);
     }
-    report.result=report.checks.liveBindingChallenge&&report.checks.sameTwoTurnHistory&&report.checks.externalCompletionAtOfficialBridge&&
-      report.checks.priorBindingFenced&&report.driver?.stage==="complete"?"PASS":"PARTIAL";
+    report.result=report.checks.liveBindingChallenge&&report.checks.guardedSubmission&&report.checks.sameTwoTurnHistory&&
+      report.checks.externalCompletionAtOfficialBridge&&report.checks.priorBindingFenced&&report.driver?.stage==="complete"?"PASS":"PARTIAL";
     report.stage="complete";
     // Test driver exits VS Code; wait briefly before scoped cleanup.
     await until(()=>ide.exited,5000);

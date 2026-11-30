@@ -76,7 +76,7 @@ exports.run=async function(){
       try {expected=JSON.parse(fs.readFileSync(path.join(root,"expected-external-turn.json"),"utf8"));}catch{return false;}
       return typeof expected.turnFingerprint==="string" && journal().some(row=>row.kind==="completion" &&
         row.exact && row.status==="completed" && row.turnFingerprint===expected.turnFingerprint);
-    },20000);
+    },35000);
     result.checks.exactEditorAfter=exactEditor(cfg.fixtureId);
     let expectedTurn;
     try{expectedTurn=JSON.parse(fs.readFileSync(path.join(root,"expected-external-turn.json"),"utf8"));}catch{}

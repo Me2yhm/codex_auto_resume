@@ -6,7 +6,7 @@ const assert = require("node:assert/strict");
 const readline = require("node:readline");
 const crypto = require("node:crypto");
 const { createProbeWebSocket } = require("./probe-websocket.cjs");
-const { childProcess, stop } = require("./probe-shared-app-server.cjs");
+const { childProcess, stop, proxy, FIXTURE_INPUT } = require("./probe-shared-app-server.cjs");
 
 const GENERAL = new Set(["initialize", "thread/list", "thread/loaded/list", "model/list",
   "config/read", "configRequirements/read", "account/read", "experimentalFeature/list", "permissionProfile/list", "collaborationMode/list"]);
@@ -124,8 +124,10 @@ async function main() {
   // These generation IDs are allocated by the same test runner that
   // created the private socket and disposable VS Code process.
   const { SharedAppServerBinding } = require("./sharedAppServerBinding.js");
+  const { SharedTurnAttempt } = require("./sharedTurnAttempt.js");
+  assert(/^[0-9a-f-]{36}$/i.test(cfg.beforeTurnId));
   const binding = new SharedAppServerBinding(cfg.serverInstance,cfg.windowInstance);
-  let checkedLease, challengeTimer, checkedChallenge;
+  let checkedLease, challengeTimer, checkedChallenge, challengeTask, external;
   const journal = path.join(root, "ide-wire.jsonl");
   let count = 0;
   function record(row) {
@@ -143,14 +145,63 @@ async function main() {
     binding.close();
     resolveDone();
   }
+  async function runGuardedFixture(challenge) {
+    const requests=[];
+    let outcome={status:"not_sent",reason:"preflight_failed"};
+    try {
+      assert(binding.capture(cfg.fixtureId),"IDE binding absent before external connect");
+      // The external writer is created only for this synthetic server,
+      // with the same explicit private socket and no real account.
+      external=proxy(cfg.binary,cfg.env,root,cfg.socket,"guarded",requests,true);
+      await external.initialize();
+      external.setFixtureId(cfg.fixtureId);
+      const resumed=await external.request("thread/resume",{threadId:cfg.fixtureId,excludeTurns:true});
+      assert.equal(resumed.thread?.id,cfg.fixtureId);
+      checkedLease=binding.capture(cfg.fixtureId);
+      const current=Boolean(checkedLease&&binding.isCurrent(checkedLease));
+      record({kind:"binding_check",nonce:challenge.nonce,current});
+      if(current){
+        const identity=Object.freeze({serverInstance:cfg.serverInstance,windowInstance:cfg.windowInstance,writerInstance:crypto.randomUUID()});
+        const port={
+          identity:()=>external.proc.exited?undefined:identity,
+          async readLatest(threadId){
+            const history=await external.request("thread/read",{threadId,includeTurns:true});
+            const latest=history.thread?.turns?.at(-1);
+            return latest?{threadId:history.thread.id,turnId:latest.id,status:latest.status}:undefined;
+          },
+          async startTurn(threadId){
+            const result=await external.request("turn/start",{threadId,input:FIXTURE_INPUT});
+            return {turnId:result.turn?.id};
+          },
+        };
+        const attempt=new SharedTurnAttempt(binding,checkedLease,port,
+          {threadId:cfg.fixtureId,turnId:cfg.beforeTurnId,status:"completed"},async()=>{
+            // The fixture has no pending user input or real work target.
+            // Only the fixed one-use challenge is authorized here.
+            const latest=JSON.parse(fs.readFileSync(path.join(root,"binding-challenge.json"),"utf8"));
+            assert.equal(latest.nonce,challenge.nonce);
+            assert.equal(latest.mode,"guarded_fixture");
+            assert.equal(cfg.token,process.env.CAR_IDE_PROBE_TOKEN);
+          });
+        outcome=await attempt.execute();
+      }else outcome={status:"not_sent",reason:"binding_changed"};
+    }catch{
+      // Any unexpected failure outside the guarded attempt cannot
+      // establish a successful submission. The fixture never retries.
+      // Preserve unknown once the request crossed the actual send boundary.
+      if(requests.some(([,method])=>method==="turn/start"))outcome={status:"delivery_unknown"};
+    }
+    record({kind:"guarded_submit",status:outcome.status});
+    fs.writeFileSync(path.join(root,"guarded-submit-result.json"),JSON.stringify({nonce:challenge.nonce,outcome,requests}),{flag:"wx"});
+  }
   function checkBindingChallenge() {
+    if(checkedChallenge)return;
     try {
       const challenge=JSON.parse(fs.readFileSync(path.join(root,"binding-challenge.json"),"utf8"));
       if(typeof challenge.nonce!=="string" || !/^[0-9a-f-]{36}$/i.test(challenge.nonce) ||
-        challenge.nonce===checkedChallenge) return;
+        challenge.mode!=="guarded_fixture")return;
       checkedChallenge=challenge.nonce;
-      checkedLease=binding.capture(cfg.fixtureId);
-      record({kind:"binding_check",nonce:challenge.nonce,current:Boolean(checkedLease&&binding.isCurrent(checkedLease))});
+      challengeTask=runGuardedFixture(challenge).catch(()=>finish(true));
     }catch(error) {
       if(error.code==="ENOENT" || error instanceof SyntaxError) return;
       finish(true);
@@ -233,6 +284,8 @@ async function main() {
     rl?.close();
     process.stdin.pause();
     socket.dispose();
+    if(external)await stop(external.proc);
+    if(challengeTask)await challengeTask;
     await stop(proc);
     record({ kind: "closed", failed });
   }
