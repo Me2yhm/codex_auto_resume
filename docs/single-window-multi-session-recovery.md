@@ -402,3 +402,33 @@ Only the newly created fixture ID and fixed synthetic input may be
 used. The mode attempts persisted same-thread resume and cross-client
 completion/history without real model quota; it is not a product
 transport and does not establish live IDE integration.
+
+### Native shared-server experiment result (2026-11-30)
+
+Windows, official extension 26.1120.50957 / bundled CLI
+0.171.0-alpha.13.2. At 2f12c54, the no-turn probe passed (two
+initialized proxy clients, one shared loaded identity, explicit
+no-rollout result for empty thread, zero model/turn requests).
+The synthetic-turn probe passed its first complete run plus three
+consecutive independent repeat runs. Each run created a fresh private
+server and fixture, completed two turns through two different clients
+on the same thread, delivered the second completion to the first
+client, and read back exactly the two completed turn IDs. Each run
+made exactly two requests to its loopback fixture and zero real
+conversation targets; the fixture rejected zero requests. Each final
+run verified cleanup complete. Full Windows regression: 476 total,
+475 passed, 0 failed, 1 skipped (existing symlink-permission case).
+No changes to production src, package configuration or installed
+extension; no production VSIX rebuild was necessary.
+
+**Scope:** shared App Server is a viable transport at the native
+protocol layer. It does not prove that the official VS Code webview
+can be connected to this same server, or that UI context, approvals,
+account isolation, replay safety and window ownership are preserved.
+The local snapshot did not contain an active IDE app-server. The
+installed extension exposes a CLI executable override but no explicit
+shared endpoint setting. Do not deploy a wrapper or switch a live
+IDE/daemon automatically. The next experiment, if pursued, is a
+disposable official-IDE profile with synthetic provider and an explicitly
+isolated transport adapter, followed by end-to-end UI event and context
+checks; otherwise retain the existing fail-closed transport behavior.
