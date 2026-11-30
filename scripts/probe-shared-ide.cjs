@@ -74,7 +74,14 @@ async function run(code,official){
     const first=(await a.request("turn/start",{threadId:id,input:FIXTURE_INPUT})).turn.id;
     await a.waitCompleted(first);
     report.checks.firstSyntheticTurn=true;
-    json(path.join(bridge,"fixture.json"),{token,binary,socket,env,fixtureId:id});
+    const metadata=await a.request("thread/read",{threadId:id,includeTurns:false});
+    assert.equal(metadata.thread?.id,id);
+    const rolloutPath=metadata.thread.path;
+    assert(typeof rolloutPath==="string"&&path.isAbsolute(rolloutPath)&&file(rolloutPath));
+    const relative=path.relative(env.CODEX_HOME,rolloutPath);
+    assert(relative&&!relative.startsWith("..")&&!path.isAbsolute(relative),"Fixture rollout outside isolated home");
+    json(path.join(bridge,"fixture.json"),{token,binary,socket,env,fixtureId:id,
+      workspace:path.join(root,"workspace"),rolloutPath});
     report.stage="launch_official_host";
     ide=childProcess(code,["--user-data-dir",path.join(root,"user-data"),"--extensions-dir",extensions,
       "--extensionDevelopmentPath="+probeDir,"--extensionTestsPath="+path.join(probeDir,"extension.js"),
@@ -84,7 +91,8 @@ async function run(code,official){
     const observed=await until(()=>read(path.join(root,"ide-ready.json"))||read(path.join(root,"ide-driver-report.json"))||(ide.exited?{stage:"ide_exited"}:undefined),65000);
     report.driver=observed;
     report.stage="external_turn_gate";
-    if(observed?.checks?.officialActivated&&observed?.checks?.initialized&&observed?.checks?.exactEditor&&observed?.checks?.exactResponse){
+    if(observed?.checks?.officialActivated&&observed?.checks?.initialized&&observed?.checks?.exactEditor&&
+        observed?.checks?.exactResponse&&observed?.checks?.exactSubscription){
       const second=(await a.request("turn/start",{threadId:id,input:FIXTURE_INPUT})).turn.id;
       json(path.join(root,"expected-external-turn.json"),{turnFingerprint:crypto.createHash("sha256").update(second).digest("hex").slice(0,24)});
       await a.waitCompleted(second);
@@ -114,6 +122,7 @@ async function run(code,official){
         exactResponses:events.filter(e=>e.kind==="response"&&e.exact&&e.ok).map(e=>e.method),
         seenFixtureInList:events.some(e=>e.kind==="response"&&e.exactResult),
         blockedMethods:[...new Set(events.filter(e=>e.kind==="blocked").map(e=>e.method))],
+        rejectedResumeFields:[...new Set(events.filter(e=>e.kind==="blocked"&&e.method==="thread/resume").flatMap(e=>e.rejectedFields??[]))],
         completionCount:events.filter(e=>e.kind==="completion"&&e.exact&&e.status==="completed").length};
     }catch{}
     report.fixtureModelRequests=model?.state.accepted??0;report.fixtureRejectedRequests=model?.state.rejected??0;

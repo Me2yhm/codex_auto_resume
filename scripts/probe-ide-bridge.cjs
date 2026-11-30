@@ -9,11 +9,46 @@ const { createProbeWebSocket } = require("./probe-websocket.cjs");
 const { childProcess, stop } = require("./probe-shared-app-server.cjs");
 
 const GENERAL = new Set(["initialize", "thread/list", "thread/loaded/list", "model/list",
-  "config/read", "configRequirements/read", "account/read"]);
-const EXACT = new Set(["thread/read", "thread/resume", "thread/turns/list", "thread/subscribe", "thread/unsubscribe"]);
+  "config/read", "configRequirements/read", "account/read", "experimentalFeature/list", "permissionProfile/list", "collaborationMode/list"]);
+const EXACT = new Set(["thread/read", "thread/resume", "thread/turns/list", "thread/items/list",
+  "thread/attachment/list", "thread/subscribe", "thread/unsubscribe"]);
 const IDE_ARGS = ["-c", "features.code_mode_host=true", "-c", "features.windows_sandbox_service=true", "app-server", "--analytics-default-enabled"];
 
-function decide(message, fixtureId) {
+function samePath(value, expected) {
+  if(typeof value !== "string" || typeof expected !== "string" || !path.isAbsolute(value) || !path.isAbsolute(expected)) return false;
+  const normalize = p => process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p);
+  return normalize(value) === normalize(expected);
+}
+
+/** Allow only explicit metadata equal to the synthetic fixture. Never
+ * silently strip or rewrite actual IDE settings to get a passing test. */
+function rejectedResumeFields(params, fixtureId, fixture = {}) {
+  const errors = [];
+  for(const [key,value] of Object.entries(params)) {
+    let valid = value === null || value === undefined;
+    if(key === "threadId") valid = value === fixtureId;
+    else if(!valid) {
+      switch(key) {
+        case "excludeTurns": valid = typeof value === "boolean"; break;
+        case "cwd": valid = samePath(value,fixture.workspace); break;
+        case "path": valid = samePath(value,fixture.rolloutPath); break;
+        case "model": valid = value === "fixture-model"; break;
+        case "modelProvider": valid = value === "fixture"; break;
+        case "approvalPolicy": valid = value === "never"; break;
+        case "sandbox": valid = value === "read-only"; break;
+        case "approvalsReviewer": valid = value === "user"; break;
+        case "initialTurnsPage": valid = value && Object.keys(value).length === 3 &&
+          value.limit === 5 && value.itemsView === "full" && value.sortDirection === "desc"; break;
+        case "config": valid = value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0; break;
+      }
+    }
+    if(!valid) errors.push(/^[a-zA-Z0-9_/-]{1,80}$/.test(key) ? key : "unknown");
+  }
+  if(params.threadId !== fixtureId && !errors.includes("threadId")) errors.push("threadId");
+  return errors;
+}
+
+function decide(message, fixtureId, fixture = {}) {
   if (!message || typeof message !== "object" || Array.isArray(message)) return false;
   const { method, id } = message;
   const p = message.params ?? {};
@@ -23,8 +58,7 @@ function decide(message, fixtureId) {
   if (EXACT.has(method)) {
     if (p.threadId !== fixtureId) return false;
     // Resume cannot redirect provider, config, cwd, or permission policy.
-    if (method === "thread/resume") return Object.entries(p).every(([key, value]) =>
-      ["threadId", "excludeTurns"].includes(key) || value === null || value === undefined);
+    if (method === "thread/resume") return rejectedResumeFields(p, fixtureId, fixture).length === 0;
     return true;
   }
   if (!GENERAL.has(method)) return false;
@@ -108,9 +142,10 @@ async function main() {
       try {
         if (line.length > 4 * 1024 * 1024) throw Error("Oversized IDE request");
         const msg = JSON.parse(line);
-        if (!decide(msg, cfg.fixtureId)) {
+        if (!decide(msg, cfg.fixtureId, cfg)) {
           const method = typeof msg.method === "string" && /^[a-zA-Z0-9_/-]{1,100}$/.test(msg.method) ? msg.method : "unknown";
-          record({ kind: "blocked", method });
+          record({ kind: "blocked", method, ...(method === "thread/resume" && msg.params && typeof msg.params === "object" ?
+            { rejectedFields: rejectedResumeFields(msg.params,cfg.fixtureId,cfg) } : {}) });
           if (typeof msg.id === "string" || Number.isSafeInteger(msg.id)) write({ id: msg.id, error: { code: -32601, message: "Method not allowed in isolated IDE fixture" } });
           return;
         }
@@ -135,7 +170,7 @@ async function main() {
   }
   return failed ? 1 : 0;
 }
-module.exports = { decide, validInvocation };
+module.exports = { decide, validInvocation, rejectedResumeFields };
 if (require.main === module) main().then(code => { process.exitCode = code; }).catch(() => {
   process.stderr.write("Isolated IDE adapter failed\n"); process.exitCode = 1;
 });

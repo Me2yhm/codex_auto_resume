@@ -1,6 +1,7 @@
 const test=require("node:test");
 const assert=require("node:assert/strict");
-const {decide,validInvocation}=require("../scripts/probe-ide-bridge.cjs");
+const path=require("node:path");
+const {decide,validInvocation,rejectedResumeFields}=require("../scripts/probe-ide-bridge.cjs");
 const A="11111111-1111-4111-8111-111111111111";
 test("IDE fixture bridge allows only exact synthetic read and resume plus safe setup",()=>{
   const q=(method,params={})=>decide({id:1,method,params},A);
@@ -23,4 +24,19 @@ test("IDE fixture launcher accepts only the observed startup invocation",()=>{
   assert(!validInvocation([...args,"--listen","ws://0.0.0.0:8080"]));
   assert(!validInvocation(["app-server"]));
   assert(!validInvocation(["login"]));
+});
+
+test("official resume metadata is accepted only when it matches the private fixture",()=>{
+  const fixture={workspace:path.resolve("isolated-fixture","workspace"),rolloutPath:path.resolve("isolated-fixture","codex","sessions","fixture.jsonl")};
+  const params={threadId:A,history:null,path:fixture.rolloutPath,model:null,modelProvider:"fixture",
+    cwd:fixture.workspace,excludeTurns:true,initialTurnsPage:{limit:5,itemsView:"full",sortDirection:"desc"},
+    approvalPolicy:"never",sandbox:"read-only",approvalsReviewer:"user",config:{}};
+  const q=p=>decide({id:1,method:"thread/resume",params:p},A,fixture);
+  assert(q(params));
+  for(const change of [{cwd:path.resolve("other")},{path:path.resolve("other.jsonl")},{modelProvider:"openai"},
+    {sandbox:"workspace-write"},{approvalPolicy:"on-request"},{config:{model_provider:"openai"}},
+    {permissions:":danger-full-access"},{initialTurnsPage:{limit:999,itemsView:"full",sortDirection:"desc"}}]){
+    assert(!q({...params,...change}));
+  }
+  assert.deepEqual(rejectedResumeFields({...params,modelProvider:"openai",sandbox:"workspace-write"},A,fixture),["modelProvider","sandbox"]);
 });

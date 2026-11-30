@@ -61,9 +61,13 @@ exports.run=async function(){
     assert(result.checks.initialized,"Official IDE initialize not observed");
     result.stage="observe_exact_request";
     result.checks.exactResponse=await waitFor(()=>journal().some(row=>row.kind==="response" &&
-      ["thread/resume","thread/read","thread/turns/list","thread/subscribe"].includes(row.method) && row.exact && row.ok),20000);
+      ["thread/resume","thread/read","thread/turns/list","thread/subscribe"].includes(row.method) && row.exact && row.ok),12000);
+    result.stage="observe_subscription";
+    result.checks.exactSubscription=await waitFor(()=>journal().some(row=>row.kind==="response" &&
+      ["thread/resume","thread/subscribe"].includes(row.method) && row.exact && row.ok),18000);
     fs.writeFileSync(path.join(root,"ide-ready.json"),JSON.stringify(result));
-    if(!result.checks.exactEditor || !result.checks.exactResponse)throw Error("Exact editor subscription not established");
+    if(!result.checks.exactEditor || !result.checks.exactResponse || !result.checks.exactSubscription)
+      throw Error("Exact editor subscription not established");
     result.stage="external_turn_event";
     result.checks.externalCompletionForwarded=await waitFor(()=>{
       let expected;
