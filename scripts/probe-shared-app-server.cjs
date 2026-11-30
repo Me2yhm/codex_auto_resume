@@ -20,6 +20,14 @@ const CONFIG = [
   'approval_policy = "never"',
   '[analytics]',
   'enabled = false',
+  '[features]',
+  'plugins = false',
+  'apps = false',
+  'remote_plugin = false',
+  'plugin_sharing = false',
+  'recommended_plugins = false',
+  'code_mode_host = false',
+  'code_mode_host_grpc = false',
   '[model_providers.fixture]',
   'name = "Isolated fixture"',
   'base_url = "http://127.0.0.1:1/v1"',
@@ -49,6 +57,17 @@ function isolatedEnvironment(root, source = process.env) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     env[key] = dir;
   }
+  // A real app-server can bootstrap a plugin catalog at startup, before
+  // any RPC. Disable that in CONFIG and independently deny Git transports
+  // in the isolated environment, including HTTPS and local file clones.
+  const gitConfig = path.join(root, "empty.gitconfig");
+  fs.writeFileSync(gitConfig, "", { flag: "wx", mode: 0o600 });
+  Object.assign(env, {
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: gitConfig,
+    GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "protocol.allow",
+    GIT_CONFIG_VALUE_0: "never", GIT_ALLOW_PROTOCOL: "",
+    GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "Never",
+  });
   return env;
 }
 
@@ -112,7 +131,9 @@ function childProcess(binary, args, env, cwd) {
   child.stderr.on("data", chunk => { row.stderr = (row.stderr + chunk).slice(-8192); });
   row.done = new Promise(resolve => {
     child.once("error", error => { row.stderr = String(error); row.exited = true; resolve(); });
-    child.once("close", code => { row.exitCode = code; row.exited = true; resolve(); });
+    // "close" waits for every inherited pipe handle; a grandchild can
+    // keep it open after the actual child exited, especially on Windows.
+    child.once("exit", code => { row.exitCode = code; row.exited = true; resolve(); });
   });
   child.stdin.on("error", () => {});
   return row;
@@ -169,15 +190,47 @@ function proxy(binary, env, root, socket, label, requests) {
 }
 
 async function stop(row) {
-  if (!row || row.exited) return;
-  // Only stop children created by this invocation, never look up or
-  // terminate an installed service, daemon, or real VS Code process.
-  row.child.stdin.end();
-  row.child.kill();
-  let timer;
-  await Promise.race([row.done, new Promise(resolve => { timer = setTimeout(resolve, 3000); })]);
-  clearTimeout(timer);
-  if (!row.exited) throw new Error("Isolated child did not exit");
+  if (!row) return;
+  try {
+    if (!row.exited) {
+      // Only stop children created by this invocation, never look up or
+      // terminate an installed service, daemon, or real VS Code process.
+      row.child.stdin.end();
+      row.child.kill();
+      let timer;
+      await Promise.race([row.done, new Promise(resolve => { timer = setTimeout(resolve, 3000); })]);
+      clearTimeout(timer);
+    }
+    if (!row.exited) throw new Error("Isolated child did not exit");
+  } finally {
+    row.child.stdin.destroy();
+    row.child.stdout.destroy();
+    row.child.stderr.destroy();
+    row.child.unref();
+  }
+}
+
+/** Windows AF_UNIX paths can be listed but return EACCES to Node stat.
+ * A new directory entry is only a readiness hint, not a working connection;
+ * the explicit proxy's initialize handshake is the actual readiness proof. */
+function socketEntryPresent(root) {
+  return fs.readdirSync(root).includes("probe.sock");
+}
+
+function removeFixture(root) {
+  if (process.platform === "win32" && socketEntryPresent(root)) {
+    // Node cannot stat Windows AF_UNIX reparse points. Remove only this
+    // exact known fixture socket leaf, never follow it or search other homes.
+    const systemRoot = process.env.SystemRoot || process.env.WINDIR;
+    const shell = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const cleanup = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-Command",
+      "$ErrorActionPreference='Stop'; Remove-Item -LiteralPath $env:CAR_FIXTURE_SOCKET -Force"], {
+      env: { ...process.env, CAR_FIXTURE_SOCKET: path.join(root, "probe.sock") },
+      windowsHide: true, shell: false, timeout: TIMEOUT_MS,
+    });
+    if (cleanup.error || cleanup.status !== 0) throw new Error("Fixture socket cleanup failed");
+  }
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
 }
 
 async function run(binary) {
@@ -197,10 +250,10 @@ async function run(binary) {
     // Never connect to the default control socket. Wait only for the
     // new endpoint in our fresh directory.
     const deadline = Date.now() + TIMEOUT_MS;
-    while (!fs.existsSync(socket) && !server.exited && Date.now() < deadline) {
+    while (!socketEntryPresent(root) && !server.exited && Date.now() < deadline) {
       await new Promise(resolve => setTimeout(resolve, 100));
     }
-    if (!fs.existsSync(socket) || server.exited) throw new Error(server.stderr || "Private socket startup timed out");
+    if (!socketEntryPresent(root) || server.exited) throw new Error(server.stderr || "Private socket startup timed out");
     report.stage = "client_a_initialize";
     a = proxy(binary, env, root, socket, "A", report.requests);
     await a.initialize();
@@ -236,14 +289,14 @@ async function run(binary) {
     }
     report.serverExitCode = server?.exitCode ?? null;
     if (!report.cleanup) {
-      try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); report.cleanup = "complete"; }
+      try { removeFixture(root); report.cleanup = "complete"; }
       catch { report.cleanup = "temporary_files_retained"; }
     }
   }
   return report;
 }
 
-module.exports = { isolatedEnvironment, classify };
+module.exports = { isolatedEnvironment, classify, socketEntryPresent };
 if (require.main === module) {
   if (process.argv.length !== 3) {
     console.error("Usage: node scripts/probe-shared-app-server.cjs ABSOLUTE_CODEX_EXECUTABLE");

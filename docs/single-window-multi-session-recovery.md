@@ -371,3 +371,17 @@ now restricts only its freshly created empty fixture directory to the
 current Windows SID and verifies that ACL before launching. On Unix it
 sets the directory mode to 0700. It does not weaken the server privacy
 check or modify any pre-existing directory permissions.
+
+The next Windows attempt created the private AF_UNIX entry, but Node's
+existsSync/stat/lstat returned false/EACCES for that entry. A directory
+listing is now only the readiness hint; proxy initialization is the
+actual transport check. The app-server also spawned a plugin catalog Git
+clone during startup (before any RPC). That fixture's process tree and
+temporary files were specifically identified and removed. The probe
+now disables plugins/apps/remote-plugin initialization and separately
+denies Git protocols using isolated Git configuration. Child shutdown
+observes the actual exit, then closes its own stdio handles rather than
+waiting indefinitely on inherited handles. The Windows socket leaf is
+removed using its exact fixture path if the server has exited.
+These safeguards prevent recurrence of observed side effects; they are
+not an OS network sandbox and cannot prove absence of all outbound traffic.
