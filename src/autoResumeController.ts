@@ -20,7 +20,7 @@ import { readQuotaPrimerSendJournal } from "./quotaPrimerSendJournal";
 import { claimWorkResume, readWorkResumeDispatch } from "./workRecoveryDispatch";
 import { CodexRpcClient } from "./codexRpcClient";
 import { resolveCodexExecutable } from "./codexLocator";
-import { sendTurnThroughOfficialCodexUi } from "./officialCodexUi";
+import { sendTurnThroughOfficialCodexUi, trySendTurnThroughExistingOfficialOwner } from "./officialCodexUi";
 import { CodexUiIpcRequestError, type CodexTurnStartOverrides } from "./codexUiIpc";
 import { QUOTA_PRIMER_STATE_KEY, QuotaPrimerState } from "./quotaPrimerState";
 import { addTextToOfficialCodexThread, tryNativeChatSubmit } from "./officialCodexBridge";
@@ -822,8 +822,9 @@ export class AutoResumeController implements vscode.Disposable {
    * Legacy active work also requires a matching editor while a backlog exists.
    */
   private hasRecoveryWindowEvidence(record: { threadId: string; windowScoped?: true }): boolean {
-    return !(record.windowScoped || (vscode.window.tabGroups && this.backlog().length)) ||
-      this.windowConversationIds().has(record.threadId.toLowerCase());
+    const ids = this.windowConversationIds();
+    return !(record.windowScoped || ids.size || (vscode.window.tabGroups && this.backlog().length)) ||
+      ids.has(record.threadId.toLowerCase());
   }
 
   private pendingQuotaCandidate(): PendingQuotaInterruption | undefined {
@@ -893,6 +894,16 @@ export class AutoResumeController implements vscode.Disposable {
 
   private async prepareRecoveryInput(armed: ArmedResume): Promise<ArmedResume | undefined> {
     if (!this.hasRecoveryWindowEvidence(armed)) return undefined;
+    if (!armed.windowScoped && this.windowConversationIds().has(armed.threadId.toLowerCase())) {
+      // Once a legacy record is tied to an exact editor, losing that tab
+      // cannot silently restore cwd-only fallback during an asynchronous read.
+      const current = this.armed();
+      if (!current || current.threadId !== armed.threadId || current.armedAtMs !== armed.armedAtMs ||
+          !this.canMonitor()) return undefined;
+      armed = { ...current, windowScoped: true };
+      await this.saveArmed(armed);
+      if (!this.canMonitor() || !this.hasRecoveryWindowEvidence(armed)) return undefined;
+    }
     if (!this.inputRecoveryEnabled() || armed.dispatchPending || armed.resumeTurnId) return armed;
     const history = await readRecoveryHistory(this.client!, armed.threadId);
     const current = this.armed();
@@ -1437,6 +1448,11 @@ export class AutoResumeController implements vscode.Disposable {
     rateLimitsAvailable: boolean,
   ): Promise<"pending" | "armed" | "cleared"> {
     if (!this.hasRecoveryWindowEvidence(candidate)) return "pending";
+    if (!candidate.windowScoped && this.windowConversationIds().has(candidate.threadId.toLowerCase())) {
+      candidate = { ...candidate, windowScoped: true };
+      await this.savePendingQuotaCandidate(candidate);
+      if (!this.canMonitor() || !this.hasRecoveryWindowEvidence(candidate)) return "pending";
+    }
     const turn = await this.turnById(candidate.threadId, candidate.turnId);
     if (!this.canMonitor() || !this.hasRecoveryWindowEvidence(candidate)) return "pending";
     if (!turn) {
@@ -1597,6 +1613,11 @@ export class AutoResumeController implements vscode.Disposable {
       this.output.appendLine(`[auto-resume] window-scoped thread ${current.threadId} is no longer open here; preserving recovery without IPC`);
       return;
     }
+    if (!armed.windowScoped && this.windowConversationIds().has(armed.threadId.toLowerCase())) {
+      armed = { ...armed, windowScoped: true };
+      await this.saveArmed(armed);
+      if (!this.canMonitor() || !this.hasRecoveryWindowEvidence(armed)) return;
+    }
     if (this.inputRecoveryEnabled() && (!current.recoveryPlan || current.recoveryPlan.action === "needs_review")) return;
     const savedInput = current.recoveryPlan?.action === "replay_input" ? replayText(current.recoveryPlan) : undefined;
     if (current.recoveryPlan?.action === "replay_input" && savedInput === undefined) return;
@@ -1713,7 +1734,7 @@ export class AutoResumeController implements vscode.Disposable {
           if (error instanceof WorkContinuationPreflightCancelled) throw error;
           throw new WorkContinuationPreflightCancelled("recovery state could not be verified before delivery");
         }
-      }, uiOverrides);
+      }, uiOverrides, armed.windowScoped === true);
     } catch (error) {
       // Unsupported/invalid attachment metadata is rejected before the IPC
       // start-turn request; release only this definitely-unsent claim and keep
@@ -1965,8 +1986,13 @@ export class AutoResumeController implements vscode.Disposable {
     logPrefix: string,
     beforeStartTurn?: () => Promise<void>,
     overrides: CodexTurnStartOverrides = {},
+    existingOwnerOnly = false,
   ): Promise<boolean> {
-    return sendTurnThroughOfficialCodexUi(threadId, prompt, this.output, logPrefix, overrides, beforeStartTurn);
+    // Mounting an editor here would manufacture the very window evidence
+    // that the final guard is supposed to check. For a scoped recovery,
+    // never open/reopen a sidebar or editor to discover an owner.
+    const send = existingOwnerOnly ? trySendTurnThroughExistingOfficialOwner : sendTurnThroughOfficialCodexUi;
+    return send(threadId, prompt, this.output, logPrefix, overrides, beforeStartTurn);
   }
 
   private scheduleNextTick(): void {

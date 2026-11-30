@@ -516,3 +516,36 @@ test("a closed tracked editor can be reconciled without dispatch or remount", as
   assert.equal(h.sends.length, 0);
   assert.equal(h.vscode.executedCommands.length, 0);
 });
+
+test("a window-scoped automatic recovery uses only an existing owner and never remounts a missing editor", async t => {
+  t.mock.method(Date, "now", () => NOW);
+  const h = harness(t, { active: recovery(A, { windowScoped: true }), windowTabs: [A], send: async () => false });
+  await h.controller.ensureClient();
+  await h.controller.tryAutomaticResume(readRecoverySlot(h.context.workspaceState, ARMED_KEY));
+  assert.equal(h.sends.length, 1);
+  assert.equal(h.sends[0].transport, "existing-owner");
+  assert.equal(h.vscode.executedCommands.length, 0);
+  assert.equal(readRecoverySlot(h.context.workspaceState, ARMED_KEY).dispatchPending, undefined);
+});
+
+test("a legacy Armed record with a different visible editor cannot fall back to cwd ownership", async t => {
+  t.mock.method(Date, "now", () => NOW);
+  const h = harness(t, { active: recovery(A), windowTabs: [B] });
+  await h.controller.ensureClient();
+  await h.controller.tryAutomaticResume(readRecoverySlot(h.context.workspaceState, ARMED_KEY));
+  assert.equal(h.sends.length, 0);
+  assert.equal(readRecoverySlot(h.context.workspaceState, ARMED_KEY).threadId, A);
+});
+
+test("a legacy record pins its matching editor before a history await; closing the tab cannot restore fallback", async t => {
+  t.mock.method(Date, "now", () => NOW);
+  const h = harness(t, { active: recovery(A), windowTabs: [A] });
+  await h.controller.ensureClient();
+  h.controller.latestTurn = async () => {
+    attachWindowTabs(h, []);
+    return failedTurn(A);
+  };
+  await h.controller.tryAutomaticResume(readRecoverySlot(h.context.workspaceState, ARMED_KEY));
+  assert.equal(h.sends.length, 0);
+  assert.equal(readRecoverySlot(h.context.workspaceState, ARMED_KEY).windowScoped, true);
+});

@@ -264,3 +264,80 @@ for (const mode of ["before-commit","after-commit"]) {
     assert.ok(!(await fs.readdir(path.join(dir,"data"))).some(name=>name.endsWith(".tmp")));
   });
 }
+
+test("two window controllers recover different queued conversations using shared files and real dispatch fences", async t => {
+  let now = NOW;
+  t.mock.method(Date, "now", () => now);
+  const { root, dir } = await fixture(t);
+  const globalStoragePath = path.join(root, "global");
+  const failed = id => ({ id: "failed-" + id, status: "failed", error: { codexErrorInfo: "usageLimitExceeded" },
+    itemsView: "full", items: [], startedAt: null, completedAt: null });
+  const turns = new Map([[A, [failed(A)]], [B, [failed(B)]]]);
+  const deliveries = [];
+  const windows = [];
+  const request = (method, params) => {
+    if (method === "account/rateLimits/read") return { ordinaryUsageAllowed: true,
+      rateLimits: { primary: { usedPercent: 1, resetsAt: NOW / 1000 + 3600, windowDurationMins: 300 }, secondary: null, rateLimitReachedType: null } };
+    if (method === "thread/list") return { data: [A, B].map(id => ({ id, cwd: "/workspace", preview: "task",
+      updatedAt: now / 1000, recencyAt: null, source: "vscode", status: { type: "inactive" } })), nextCursor: null };
+    if (method === "thread/turns/list") return { data: turns.get(params.threadId), nextCursor: null };
+    throw new Error("Unexpected " + method);
+  };
+  function make(id) {
+    const h = createControllerHarness({ workspaceStoragePath: root, workspaceState: legacy(),
+      realCoordination: true, globalStoragePath, request });
+    windows.push(h);
+    h.vscode.window.tabGroups = { all: [{ tabs: [{ input: new h.vscode.TabInputCustom(id) }] }] };
+    h.controller.sendThroughOfficialUi = async (target, _prompt, _prefix, guard, _overrides, existingOnly) => {
+      assert.equal(target, id);
+      assert.equal(existingOnly, true);
+      await guard();
+      deliveries.push(target);
+      turns.get(target).unshift({ id: "completed-" + target, status: "completed", error: null, startedAt: now / 1000 });
+      return true;
+    };
+    h.controller.waitForNewTurn = async () => undefined;
+    h.controller.observeTrackedResumeAttempt = async () => {};
+    return h;
+  }
+  const one = make(A), two = make(B);
+  try {
+    const store = new SharedRecoveryStore(dir, legacy());
+    await two.tick();
+    assert.equal(store.read().state.armed.threadId, A);
+    assert.deepEqual(deliveries, []);
+    now += 10000;
+    await two.tick();
+    assert.deepEqual(deliveries, [B]);
+    assert.equal(store.read().state.armed.threadId, B);
+    assert.ok(store.read().state.armed.dispatchPending);
+    // The other window can verify the exact already-issued Turn, but never send B.
+    await one.tick();
+    assert.equal(store.read().state.armed, undefined);
+    assert.deepEqual(store.read().state.backlog.map(item => item.threadId), [A]);
+    await one.tick();
+    assert.deepEqual(deliveries, [B]);
+    now += 10000;
+    await one.tick();
+    assert.deepEqual(deliveries, [B, A]);
+    await two.tick();
+    assert.equal(store.read().state.armed, undefined);
+    assert.deepEqual(store.read().state.backlog, []);
+    const reopened = make(A);
+    await reopened.tick();
+    assert.deepEqual(deliveries, [B, A], "restart must not resurrect migrated records");
+    // A second interruption on the same conversation is a distinct dispatch identity.
+    now += 60000;
+    turns.get(A).unshift({ ...failed(A), id: "second-quota-" + A });
+    await reopened.tick();
+    assert.equal(store.read().state.armed.interruptedTurnId, "second-quota-" + A);
+    await reopened.tick();
+    assert.deepEqual(deliveries, [B, A]);
+    now += 10000;
+    await reopened.tick();
+    assert.deepEqual(deliveries, [B, A, A]);
+    assert.equal((await fs.readdir(path.join(globalStoragePath, "work-resume-dispatches"))).length, 3);
+  } finally {
+    for (const h of windows) { await h.controller.recovery.clear().catch(() => {}); h.dispose(); }
+  }
+});

@@ -211,3 +211,11 @@ Already-started dispatches may be reconciled by their exact persisted
 identity without a visible editor, but that read-only reconciliation
 cannot send. Ambiguous dispatches remain protected. Malformed persisted
 dispatch markers and conflicting tracked/pending markers fail closed.
+
+An already window-scoped recovery uses only an existing official IPC
+owner. Automatic recovery does not reopen the sidebar or mount an editor
+to manufacture its own ownership evidence. A legacy record observed in
+an exact editor is pinned to that editor scope before awaiting history;
+a different visible editor is affirmative contrary evidence. The no-tab
+legacy sidebar-only fallback still lacks a native window identity and
+is not a solution for pure-sidebar multi-window discovery.

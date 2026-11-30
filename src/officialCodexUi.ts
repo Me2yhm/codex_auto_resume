@@ -63,9 +63,10 @@ export async function trySendTurnThroughExistingOfficialOwner(
     await ipc.startTurn(threadId, prompt, versions, ownerClientId, overrides);
     return true;
   } catch (error) {
-    if (ownerClientId) throw error;
+    if (ownerClientId || (error instanceof CodexUiIpcRequestError &&
+        ["pasted-text-attachments-unsupported", "invalid-pasted-text-attachment"].includes(error.code))) throw error;
     output.appendLine(
-      `[${logPrefix}] silent owner discovery unavailable: ${(error as Error).message}; trying the direct writer path`,
+      `[${logPrefix}] silent owner discovery unavailable: ${(error as Error).message}; no UI turn was submitted`,
     );
     return false;
   } finally {
