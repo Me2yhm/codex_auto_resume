@@ -127,6 +127,29 @@ test("dispatch reads reject corrupt records and filesystem failures without repl
   const storageFile = path.join(root, "storage-is-a-file");
   await fs.writeFile(storageFile, "not a directory");
   await assert.rejects(readWorkResumeDispatch(storageFile, expected));
+  const nested = path.join(root, "nested", "storage");
+  assert.equal(await readWorkResumeDispatch(nested, expected), undefined);
+  assert.deepEqual(await fs.readdir(root).then(names => names.sort()),
+    ["storage-is-a-file", "work-resume-dispatches"]);
+});
+
+test("dispatch reads and known-unsent releases fail closed when the claims directory becomes a file", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "codex-final-review-path-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const expected = { threadId: THREAD_ID, beforeTurnId: TURN_ID };
+  const claim = await claimWorkResume(root, { ...expected, sentAtMs: NOW });
+  const directory = path.join(root, "work-resume-dispatches");
+  const saved = path.join(root, "saved-dispatches");
+  await fs.rename(directory, saved);
+  await fs.writeFile(directory, "not a directory");
+  await assert.rejects(readWorkResumeDispatch(root, expected));
+  await assert.rejects(claim.releaseUnsent());
+  assert.equal(await fs.readFile(directory, "utf8"), "not a directory");
+  await fs.unlink(directory);
+  await fs.rename(saved, directory);
+  assert.deepEqual(await readWorkResumeDispatch(root, expected), claim.record);
+  await claim.releaseUnsent();
+  assert.equal(await readWorkResumeDispatch(root, expected), undefined);
 });
 
 test("official owner discovery rechecks recovery priority immediately before starting a Primer turn", async (t) => {
