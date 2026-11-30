@@ -24,12 +24,16 @@ exports.run=async function(){
   const result={stage:"start",checks:{}};
   try{
     const cfg=JSON.parse(fs.readFileSync(path.join(root,"bridge","fixture.json"),"utf8"));
-    assert.equal(cfg.token,process.env.CAR_IDE_PROBE_TOKEN);
-    assert.equal(vscode.workspace.workspaceFolders[0].uri.fsPath.toLowerCase(),path.join(root,"workspace").toLowerCase());
     const official=vscode.extensions.getExtension("openai.chatgpt");
-    assert(official && official.extensionPath.toLowerCase().startsWith(path.join(root,"extensions").toLowerCase()+path.sep));
-    assert.equal(vscode.workspace.getConfiguration("chatgpt").get("cliExecutable"),path.join(root,"bridge","fixture-cli.exe"));
-    assert(!vscode.extensions.getExtension("me2yhm.codex-auto-resume"));
+    result.checks.tokenMatches=cfg.token===process.env.CAR_IDE_PROBE_TOKEN;
+    result.checks.workspaceMatches=vscode.workspace.workspaceFolders?.[0]?.uri.fsPath.toLowerCase()===path.join(root,"workspace").toLowerCase();
+    result.checks.officialFound=Boolean(official);
+    result.checks.officialPathIsolated=Boolean(official?.extensionPath.toLowerCase().startsWith(path.join(root,"extensions").toLowerCase()+path.sep));
+    result.checks.cliOverrideMatches=vscode.workspace.getConfiguration("chatgpt").get("cliExecutable")===path.join(root,"bridge","fixture-cli.exe");
+    result.checks.productionAutoResumeAbsent=!vscode.extensions.getExtension("me2yhm.codex-auto-resume");
+    for(const key of ["tokenMatches","workspaceMatches","officialFound","officialPathIsolated","cliOverrideMatches","productionAutoResumeAbsent"]){
+      if(!result.checks[key]) {result.stage="isolation_"+key;throw Error("Fixture isolation precondition failed");}
+    }
     result.stage="activate";
     await official.activate();
     result.checks.officialActivated=official.isActive;
