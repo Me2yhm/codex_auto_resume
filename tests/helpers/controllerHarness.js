@@ -210,4 +210,25 @@ function createControllerHarness(options = {}) {
   };
 }
 
-module.exports = { createControllerHarness, createMemoryMemento, createVscodeMock, loadWithMocks };
+// Read/write effective recovery slots in fixtures that predate the single
+// snapshot. The real in-memory Memento remains unmodified so atomic-write
+// and migration tests can inspect its raw keys and update history.
+const recoveryStateKey = "codexAutoResume.recoveryState.v1";
+const recoverySlots = {
+  "codexAutoResume.armed": "armed",
+  "codexAutoResume.pendingQuotaCandidate": "pending",
+  "codexAutoResume.recoveryBacklog.v1": "backlog",
+};
+function readRecoverySlot(storage, key) {
+  const snapshot = storage.get(recoveryStateKey);
+  if (!snapshot || !recoverySlots[key]) return storage.get(key);
+  const value = snapshot[recoverySlots[key]];
+  return recoverySlots[key] === "backlog" && !value?.length ? undefined : value;
+}
+async function writeRecoverySlot(storage, key, value) {
+  const snapshot = storage.get(recoveryStateKey);
+  if (!snapshot || !recoverySlots[key]) return storage.update(key, value);
+  await storage.update(recoveryStateKey, { ...snapshot, [recoverySlots[key]]: value });
+}
+module.exports = { createControllerHarness, createMemoryMemento, createVscodeMock, loadWithMocks,
+  readRecoverySlot, writeRecoverySlot };

@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { createControllerHarness, createMemoryMemento } = require("./helpers/controllerHarness.js");
+const { createControllerHarness, createMemoryMemento, readRecoverySlot } = require("./helpers/controllerHarness.js");
 
 const NOW = 1_900_000_000_000;
 const OLD = "00000000-0000-4000-8000-000000000001";
@@ -66,7 +66,7 @@ test("five-root workspace chooses a one-minute-old quota failure in descendant o
   assert.equal(armed?.threadId, NEW, h.logs.join("\n"));
   assert.equal(armed?.interruptedTurnId, "quota-" + NEW);
   assert.equal(armed?.reason, "usageLimitExceeded");
-  assert.equal(h.state.get("codexAutoResume.pendingQuotaCandidate"), undefined);
+  assert.equal(readRecoverySlot(h.state, "codexAutoResume.pendingQuotaCandidate"), undefined);
   assert.equal(h.sends.length, 0);
   assert.ok(h.requests.some(x => x.method === "thread/list" && Array.isArray(x.params.cwd)));
   assert.ok(h.requests.some(x => x.method === "thread/list" && !x.params.cwd));
@@ -78,7 +78,7 @@ test("newer exact-root completed conversation remains latest; do not arm an olde
   const h = makeHarness(t, { rootAgeMinutes: 1, descendantAgeMinutes: 379, newestFailed: true });
   await h.tick();
   assert.equal(h.state.get(ARM), undefined);
-  assert.equal(h.state.get("codexAutoResume.pendingQuotaCandidate"), undefined);
+  assert.equal(readRecoverySlot(h.state, "codexAutoResume.pendingQuotaCandidate"), undefined);
   assert.equal(h.sends.length, 0);
   assert.ok(h.logs.some(line => line.includes("observed thread=" + OLD) && line.includes("status=completed")));
 });
@@ -87,6 +87,6 @@ test("selection never promotes a stale quota failure outside the configured rece
   const h = makeHarness(t, { rootAgeMinutes: 9000, descendantAgeMinutes: 9001 });
   await h.tick();
   assert.equal(h.state.get(ARM), undefined);
-  assert.equal(h.state.get("codexAutoResume.pendingQuotaCandidate"), undefined);
+  assert.equal(readRecoverySlot(h.state, "codexAutoResume.pendingQuotaCandidate"), undefined);
   assert.equal(h.sends.length, 0);
 });

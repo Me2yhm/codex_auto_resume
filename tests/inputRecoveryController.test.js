@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { createControllerHarness } = require('./helpers/controllerHarness');
+const { createControllerHarness, readRecoverySlot, writeRecoverySlot } = require('./helpers/controllerHarness');
 const KEY = 'codexAutoResume.armed';
 const NOW = 1_900_000_000_000;
 const THREAD = 'input-aware-work';
@@ -55,7 +55,7 @@ function setup(t, options = {}) {
   t.after(h.dispose);
   return Object.assign(h, {
     sent, previews,
-    state: () => h.context.workspaceState.get(KEY),
+    state: () => readRecoverySlot(h.context.workspaceState, KEY),
     advance(ms = 10000) { now += ms; },
     setTurns(value) { turns = value; },
     setQuota(value) { rates = value; },
@@ -166,7 +166,7 @@ test('replayed input that later performs work and exhausts quota is reclassified
   const h = setup(t, { policy: 'replayStableUserOnly' });
   await h.tick(); h.advance(); await h.tick(); h.advance(); await h.tick();
   const attempted = { ...h.state(), resumeTurnId: 'executed-replay', dispatchPending: undefined };
-  await h.context.workspaceState.update(KEY, attempted);
+  await writeRecoverySlot(h.context.workspaceState, KEY, attempted);
   h.setTurns([turn('executed-replay', true)]);
   h.setQuota(quota(false)); h.advance(); await h.tick();
   assert.equal(h.state().interruptedTurnId, 'executed-replay');
@@ -597,7 +597,7 @@ test('Review in-flight warning is explicit; a parallel Inspect is read-only and 
 
 test('Review without an Armed target reports absence rather than incorrectly claiming in-flight', async t => {
   const h = setup(t, { available: false });
-  await h.context.workspaceState.update(KEY, undefined);
+  await writeRecoverySlot(h.context.workspaceState, KEY, undefined);
   await h.controller.reviewRecoveryInput();
   assert.equal(h.previews.length, 0);
   assert.ok(h.vscode.messages.some(x => x.message.includes('no Armed recovery target')));
@@ -683,7 +683,7 @@ test('old persisted multiple-input Review is repaired on next poll after install
     inputs: [], evidence: [], stale: false,
     stableSinceMs: NOW - 60000, observedAtMs: NOW - 30000,
   };
-  await h.context.workspaceState.update(KEY, { ...h.state(), recoveryPlan: former });
+  await writeRecoverySlot(h.context.workspaceState, KEY, { ...h.state(), recoveryPlan: former });
   await h.tick();
   assert.equal(h.state().recoveryPlan.action, 'continue');
   assert.equal(h.state().recoveryPlan.reason, 'replayed_input_followed_by_execution');
@@ -742,7 +742,7 @@ test('G4 context compaction reclassifies previous unknown-item Review and sends 
     stableSinceMs: NOW - 30_000, observedAtMs: NOW - 10_000,
     stale: false,
   };
-  await h.context.workspaceState.update(KEY, { ...h.state(), recoveryPlan: prior });
+  await writeRecoverySlot(h.context.workspaceState, KEY, { ...h.state(), recoveryPlan: prior });
   await h.tick();
   assert.equal(h.state().recoveryPlan.action, 'continue');
   assert.equal(h.state().recoveryPlan.reason, 'recorded_execution_after_input');
@@ -779,7 +779,7 @@ test('Windows second quota with clock.sleep reclassifies saved Review and sends 
     fingerprint: recoveryFingerprint({ turns: [source], complete: true }),
     stableSinceMs: NOW - 30_000, observedAtMs: NOW - 10_000, stale: false,
   };
-  await h.context.workspaceState.update(KEY, { ...h.state(), recoveryPlan: previous });
+  await writeRecoverySlot(h.context.workspaceState, KEY, { ...h.state(), recoveryPlan: previous });
   await h.tick();
   assert.equal(h.state().recoveryPlan.action, 'continue');
   assert.equal(h.state().recoveryPlan.reason, 'recorded_execution_after_input');
@@ -962,7 +962,7 @@ test('Inspect Recovery Interactions only reads the pinned source turn and never 
 
 test('Inspect Recovery Interactions fails safely without a saved source turn', async t => {
   const h = setup(t, { available: false });
-  await h.context.workspaceState.update(KEY, undefined);
+  await writeRecoverySlot(h.context.workspaceState, KEY, undefined);
   const updates = h.context.workspaceState.updates.length;
   await h.controller.inspectRecoveryInteractions();
   assert.equal(h.previews.length, 0);
@@ -994,7 +994,7 @@ test('read-only interaction diagnosis can inspect a saved ambiguous historical s
   const source = turn('past-ambiguous-turn', true);
   source.items.push({ type: 'agentMessage', questions: [{ requestId: 'SECRET_REQUEST_ID' }] });
   const h = setup(t, { turns: [source] });
-  await h.context.workspaceState.update(KEY, undefined);
+  await writeRecoverySlot(h.context.workspaceState, KEY, undefined);
   await h.context.workspaceState.update('codexAutoResume.recoveryDecisionHistory', [{
     observedAtMs: NOW - 60000, threadId: THREAD, sourceTurnId: source.id,
     action: 'needs_review', reason: 'unanswered_question_or_approval',

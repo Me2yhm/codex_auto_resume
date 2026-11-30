@@ -4,7 +4,7 @@ import type { ArmedResume } from "./types";
 export const RECOVERY_BACKLOG_KEY = "codexAutoResume.recoveryBacklog.v1";
 export const MAX_RECOVERY_BACKLOG = 64;
 
-function isArmedResume(value: unknown): value is ArmedResume {
+export function isArmedResume(value: unknown): value is ArmedResume {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const item = value as Record<string, unknown>;
   return typeof item.threadId === "string" && item.threadId.length > 0 &&
@@ -24,10 +24,10 @@ export function readRecoveryBacklog(value: unknown): ArmedResume[] {
   }
   const seen = new Set<string>();
   for (const entry of value) {
-    if (!isArmedResume(entry) || seen.has(entry.threadId)) {
+    if (!isArmedResume(entry) || seen.has(entry.threadId.toLowerCase())) {
       throw new Error("Invalid or duplicate multi-session recovery record; preserved for manual inspection");
     }
-    seen.add(entry.threadId);
+    seen.add(entry.threadId.toLowerCase());
   }
   return value as ArmedResume[];
 }
@@ -38,7 +38,8 @@ export function enqueueRecovery(
   record: ArmedResume,
   activeThreadId?: string,
 ): ArmedResume[] {
-  if (record.threadId === activeThreadId || backlog.some(item => item.threadId === record.threadId)) {
+  const id = record.threadId.toLowerCase();
+  if (id === activeThreadId?.toLowerCase() || backlog.some(item => item.threadId.toLowerCase() === id)) {
     return backlog;
   }
   if (backlog.length >= MAX_RECOVERY_BACKLOG) return backlog;

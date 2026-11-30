@@ -3,7 +3,7 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { createControllerHarness, createVscodeMock, loadWithMocks } = require("./helpers/controllerHarness.js");
+const { createControllerHarness, createVscodeMock, loadWithMocks, readRecoverySlot } = require("./helpers/controllerHarness.js");
 const { claimWorkResume, readWorkResumeDispatch } = require("../dist/workRecoveryDispatch.js");
 const { RecoveryCoordinator, readRecoveryPriority } = require("../dist/recoveryCoordination.js");
 const { readQuotaPrimerSendJournal } = require("../dist/quotaPrimerSendJournal.js");
@@ -35,7 +35,7 @@ function harness(t, options = {}) {
   h.controller.waitForNewTurn = async () => undefined;
   h.controller.observeTrackedResumeAttempt = async () => {};
   t.after(h.dispose);
-  return Object.assign(h, { state: () => h.context.workspaceState.get(ARMED_KEY) });
+  return Object.assign(h, { state: () => readRecoverySlot(h.context.workspaceState, ARMED_KEY) });
 }
 
 test("an adopting window retries a definitively unsent host dispatch after its creator disables", async (t) => {

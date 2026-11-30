@@ -132,3 +132,21 @@ enrolled. Keep the editor open; the existing window-scoped guard applies.
 This is not automatic sidebar enumeration. Enrollment never approves an
 input or submits a message, and existing records are not duplicated.
 Native Local and Remote route verification is still required.
+
+## Single-snapshot persistence
+
+The controller now lazily migrates the legacy Armed, Pending and Backlog
+keys into one versioned `codexAutoResume.recoveryState.v1` Memento value.
+Promotion, manual selection, known-unsent deferral, pending-to-active
+promotion and Disable each update all affected slots in a single write.
+A missing snapshot permits migration; an invalid snapshot never falls
+back to stale legacy keys. The legacy keys are retained for forensic
+inspection, not kept synchronized. Do not downgrade to a build using
+the legacy keys while this snapshot contains active or queued work.
+
+The schema rejects duplicate conversation IDs and conflicting legacy
+records. A rejected write blocks further dispatch in that controller until
+reload; no synthetic success is reported. Same-controller stale transitions
+are rejected. This closes the two-write crash window but does NOT provide
+a compare-and-swap transaction across independent VS Code extension-host
+Memento caches. Cross-window persistence isolation remains a release gate.

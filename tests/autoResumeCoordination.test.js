@@ -3,7 +3,7 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { createControllerHarness } = require("./helpers/controllerHarness.js");
+const { createControllerHarness, readRecoverySlot } = require("./helpers/controllerHarness.js");
 const { readRecoveryPriority } = require("../dist/recoveryCoordination.js");
 
 const ARMED_KEY = "codexAutoResume.armed";
@@ -84,7 +84,7 @@ function harnessInStorage(t, shared, options = {}) {
   return Object.assign(h, {
     setResponse(value) { response = value; },
     setTurns(value) { turns = value; },
-    state: () => h.context.workspaceState.get(ARMED_KEY),
+    state: () => readRecoverySlot(h.context.workspaceState, ARMED_KEY),
   });
 }
 
@@ -234,7 +234,7 @@ test("Disable and re-enable while an old turn read is pending cannot resurrect i
 
   assert.equal(h.vscode.configuration["codexAutoResume.enabled"], true);
   assert.equal(h.state(), undefined);
-  assert.equal(h.context.workspaceState.get(PENDING_KEY), undefined);
+  assert.equal(readRecoverySlot(h.context.workspaceState, PENDING_KEY), undefined);
   assert.equal((await readRecoveryPriority(shared.root)).status, "clear");
   assert.equal(h.sends.length, 0);
 });

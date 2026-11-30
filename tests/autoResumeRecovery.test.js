@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { createControllerHarness } = require("./helpers/controllerHarness.js");
+const { createControllerHarness, readRecoverySlot } = require("./helpers/controllerHarness.js");
 
 const ARMED_KEY = "codexAutoResume.armed";
 const PENDING_KEY = "codexAutoResume.pendingQuotaCandidate";
@@ -86,8 +86,8 @@ function setup(t, options = {}) {
     advance(ms) { clock.now += ms; },
     setQuota(value) { currentQuota = value; },
     setTurns(value) { turns = value; },
-    state: () => harness.context.workspaceState.get(ARMED_KEY),
-    pending: () => harness.context.workspaceState.get(PENDING_KEY),
+    state: () => readRecoverySlot(harness.context.workspaceState, ARMED_KEY),
+    pending: () => readRecoverySlot(harness.context.workspaceState, PENDING_KEY),
   });
 }
 

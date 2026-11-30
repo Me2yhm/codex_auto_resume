@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 
-const { createControllerHarness } = require("./helpers/controllerHarness.js");
+const { createControllerHarness, readRecoverySlot } = require("./helpers/controllerHarness.js");
 
 const ARMED_STATE_KEY = "codexAutoResume.armed";
 
@@ -43,18 +43,18 @@ test("0.3.9 regression: a tracked interrupted/null turn stays tracked until comp
   t.after(harness.dispose);
 
   await harness.tick();
-  assert.deepEqual(harness.context.workspaceState.get(ARMED_STATE_KEY), armed);
+  assert.deepEqual(readRecoverySlot(harness.context.workspaceState, ARMED_STATE_KEY), armed);
   assert.match(harness.vscode.statusBars[0].text, /Verifying/);
   assert.equal(harness.sends.length, 0);
 
   // Repeated polls of the transient persisted state cannot start a second turn.
   await harness.tick();
-  assert.equal(harness.context.workspaceState.get(ARMED_STATE_KEY).resumeTurnId, armed.resumeTurnId);
+  assert.equal(readRecoverySlot(harness.context.workspaceState, ARMED_STATE_KEY).resumeTurnId, armed.resumeTurnId);
   assert.equal(harness.sends.length, 0);
 
   turnStatus = "completed";
   await harness.tick();
-  assert.equal(harness.context.workspaceState.get(ARMED_STATE_KEY), undefined);
+  assert.equal(readRecoverySlot(harness.context.workspaceState, ARMED_STATE_KEY), undefined);
   assert.match(harness.vscode.statusBars[0].text, /Monitoring/);
   assert.equal(harness.sends.length, 0);
   assert.ok(harness.logs.some((line) => line.includes("completed; resumed and disarmed")));

@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { createControllerHarness, createMemoryMemento } = require("./helpers/controllerHarness.js");
+const { createControllerHarness, createMemoryMemento, readRecoverySlot } = require("./helpers/controllerHarness.js");
 const {
   RECOVERY_BACKLOG_KEY, enqueueRecovery, readRecoveryBacklog,
   recoveryQueueSummary, selectNextRecovery,
@@ -96,23 +96,23 @@ test("one window discovers all its visible quota-failed conversations without re
   t.mock.method(Date, "now", () => NOW);
   const h = harness(t);
   await h.tick();
-  const backlog = h.context.workspaceState.get(RECOVERY_BACKLOG_KEY);
+  const backlog = readRecoverySlot(h.context.workspaceState, RECOVERY_BACKLOG_KEY);
   assert.ok(backlog, h.logs.join("\n"));
   assert.deepEqual(backlog.map(item => item.threadId), [B, C]);
-  assert.equal(h.context.workspaceState.get(ARMED_KEY).threadId, A);
+  assert.equal(readRecoverySlot(h.context.workspaceState, ARMED_KEY).threadId, A);
   assert.ok(backlog.every(item => item.recoveryPlan));
   assert.equal(h.sends.length, 0);
   await h.tick();
-  assert.deepEqual(h.context.workspaceState.get(RECOVERY_BACKLOG_KEY).map(item => item.threadId), [B, C]);
+  assert.deepEqual(readRecoverySlot(h.context.workspaceState, RECOVERY_BACKLOG_KEY).map(item => item.threadId), [B, C]);
 });
 
 test("same workspace conversations from other windows are never automatically queued", async (t) => {
   t.mock.method(Date, "now", () => NOW);
   const h = harness(t, { windowTabs: [A, B] });
   await h.tick();
-  assert.ok(h.context.workspaceState.get(RECOVERY_BACKLOG_KEY), h.logs.join("\n"));
-  assert.deepEqual(h.context.workspaceState.get(RECOVERY_BACKLOG_KEY).map(item => item.threadId), [B]);
-  assert.equal(h.context.workspaceState.get(ARMED_KEY).threadId, A);
+  assert.ok(readRecoverySlot(h.context.workspaceState, RECOVERY_BACKLOG_KEY), h.logs.join("\n"));
+  assert.deepEqual(readRecoverySlot(h.context.workspaceState, RECOVERY_BACKLOG_KEY).map(item => item.threadId), [B]);
+  assert.equal(readRecoverySlot(h.context.workspaceState, ARMED_KEY).threadId, A);
   assert.equal(h.sends.length, 0);
 });
 
@@ -124,8 +124,8 @@ test("a reviewed-out active conversation yields to another ready saved conversat
       recovery(C, { recoveryPlan: plan("continue") })],
   });
   await h.tick();
-  assert.equal(h.context.workspaceState.get(ARMED_KEY).threadId, C, h.logs.join("\n"));
-  const backlog = h.context.workspaceState.get(RECOVERY_BACKLOG_KEY);
+  assert.equal(readRecoverySlot(h.context.workspaceState, ARMED_KEY).threadId, C, h.logs.join("\n"));
+  const backlog = readRecoverySlot(h.context.workspaceState, RECOVERY_BACKLOG_KEY);
   assert.deepEqual(backlog.map(item => item.threadId), [B, A]);
   assert.equal(h.sends.length, 0);
 });
@@ -138,13 +138,13 @@ test("a backlog survives controller recreation and restores the exact input deci
   });
   const first = harness(t, { workspaceState: state, windowTabs: [A] });
   await first.tick();
-  assert.equal(state.get(RECOVERY_BACKLOG_KEY)[0].replayAttempts, 1);
+  assert.equal(readRecoverySlot(state, RECOVERY_BACKLOG_KEY)[0].replayAttempts, 1);
   first.dispose();
   const second = harness(t, { workspaceState: state, windowTabs: [A, B] });
   await second.tick();
-  assert.equal(state.get(ARMED_KEY).threadId, B, second.logs.join("\n"));
-  assert.equal(state.get(ARMED_KEY).replayAttempts, 1);
-  assert.equal(state.get(RECOVERY_BACKLOG_KEY)[0].threadId, A);
+  assert.equal(readRecoverySlot(state, ARMED_KEY).threadId, B, second.logs.join("\n"));
+  assert.equal(readRecoverySlot(state, ARMED_KEY).replayAttempts, 1);
+  assert.equal(readRecoverySlot(state, RECOVERY_BACKLOG_KEY)[0].threadId, A);
 });
 
 test("a corrupt backlog fails closed and does not send any continuation", async (t) => {
@@ -153,7 +153,7 @@ test("a corrupt backlog fails closed and does not send any continuation", async 
   const h = harness(t, { workspaceState: state });
   await h.tick();
   assert.equal(h.sends.length, 0);
-  assert.equal(state.get(RECOVERY_BACKLOG_KEY).length, 1);
+  assert.equal(readRecoverySlot(state, RECOVERY_BACKLOG_KEY).length, 1);
   assert.ok(h.logs.some(line => /Invalid.*recovery record/.test(line)));
 });
 
@@ -166,14 +166,14 @@ test("definitive no-owner defers one conversation without losing its saved input
     send: async () => false,
   });
   await h.controller.ensureClient();
-  await h.controller.tryAutomaticResume(h.context.workspaceState.get(ARMED_KEY));
+  await h.controller.tryAutomaticResume(readRecoverySlot(h.context.workspaceState, ARMED_KEY));
   assert.equal(h.sends.length, 1);
-  assert.equal(h.context.workspaceState.get(ARMED_KEY), undefined);
-  assert.deepEqual(h.context.workspaceState.get(RECOVERY_BACKLOG_KEY).map(entry => entry.threadId), [B, A]);
-  assert.equal(h.context.workspaceState.get(RECOVERY_BACKLOG_KEY)[1].dispatchPending, undefined);
+  assert.equal(readRecoverySlot(h.context.workspaceState, ARMED_KEY), undefined);
+  assert.deepEqual(readRecoverySlot(h.context.workspaceState, RECOVERY_BACKLOG_KEY).map(entry => entry.threadId), [B, A]);
+  assert.equal(readRecoverySlot(h.context.workspaceState, RECOVERY_BACKLOG_KEY)[1].dispatchPending, undefined);
   await h.tick();
-  assert.equal(h.context.workspaceState.get(ARMED_KEY).threadId, B);
-  assert.deepEqual(h.context.workspaceState.get(RECOVERY_BACKLOG_KEY).map(entry => entry.threadId), [A]);
+  assert.equal(readRecoverySlot(h.context.workspaceState, ARMED_KEY).threadId, B);
+  assert.deepEqual(readRecoverySlot(h.context.workspaceState, RECOVERY_BACKLOG_KEY).map(entry => entry.threadId), [A]);
   assert.equal(h.sends.length, 1, "new target must independently confirm available quota");
 });
 
@@ -185,7 +185,7 @@ test("another window cannot dispatch an active multi-session target absent from 
     windowTabs: [B],
   });
   await h.tick();
-  assert.equal(h.context.workspaceState.get(ARMED_KEY).threadId, A);
+  assert.equal(readRecoverySlot(h.context.workspaceState, ARMED_KEY).threadId, A);
   assert.equal(h.sends.length, 0);
   assert.ok(h.logs.every(line => !line.includes("confirmed quota recovery for " + A)));
 });
@@ -199,8 +199,8 @@ test("Review explicitly selects a queued conversation without losing the outgoin
     quickPickIndex: 1,
   });
   assert.equal(await h.controller.selectRecoveryForReview(), true);
-  assert.equal(h.context.workspaceState.get(ARMED_KEY).threadId, B);
-  assert.deepEqual(h.context.workspaceState.get(RECOVERY_BACKLOG_KEY).map(item => item.threadId), [A]);
+  assert.equal(readRecoverySlot(h.context.workspaceState, ARMED_KEY).threadId, B);
+  assert.deepEqual(readRecoverySlot(h.context.workspaceState, RECOVERY_BACKLOG_KEY).map(item => item.threadId), [A]);
   assert.equal(h.sends.length, 0);
   assert.ok(h.vscode.messages.some(entry => entry.type === "quick-pick" && entry.message === B));
 });
@@ -215,8 +215,8 @@ test("Review cannot switch from an ambiguous in-flight continuation", async (t) 
     windowTabs: [A, B],
   });
   assert.equal(await h.controller.selectRecoveryForReview(), false);
-  assert.equal(h.context.workspaceState.get(ARMED_KEY).threadId, A);
-  assert.equal(h.context.workspaceState.get(RECOVERY_BACKLOG_KEY)[0].threadId, B);
+  assert.equal(readRecoverySlot(h.context.workspaceState, ARMED_KEY).threadId, A);
+  assert.equal(readRecoverySlot(h.context.workspaceState, RECOVERY_BACKLOG_KEY)[0].threadId, B);
   assert.equal(h.sends.length, 0);
 });
 
@@ -227,9 +227,9 @@ test("a queued window-scoped conversation cannot dispatch after its tab moves ou
     windowTabs: [A],
   });
   await h.controller.ensureClient();
-  await h.controller.tryAutomaticResume(h.context.workspaceState.get(ARMED_KEY));
+  await h.controller.tryAutomaticResume(readRecoverySlot(h.context.workspaceState, ARMED_KEY));
   assert.equal(h.sends.length, 0);
-  assert.equal(h.context.workspaceState.get(ARMED_KEY).threadId, B);
+  assert.equal(readRecoverySlot(h.context.workspaceState, ARMED_KEY).threadId, B);
   assert.ok(h.logs.some(line => line.includes("no longer open here")));
 });
 
@@ -237,7 +237,7 @@ test("a collected multi-session candidate records its window-scoped dispatch gua
   t.mock.method(Date, "now", () => NOW);
   const h = harness(t, { windowTabs: [A, B] });
   await h.tick();
-  const entry = h.context.workspaceState.get(RECOVERY_BACKLOG_KEY)[0];
+  const entry = readRecoverySlot(h.context.workspaceState, RECOVERY_BACKLOG_KEY)[0];
   assert.equal(entry.threadId, B);
   assert.equal(entry.windowScoped, true);
 });
@@ -249,8 +249,8 @@ test("legacy single-target recovery still arms quota-failed sidebar-only work wh
     windowTabs: [],
   });
   await h.tick();
-  assert.equal(h.context.workspaceState.get(ARMED_KEY).threadId, A);
-  assert.equal(h.context.workspaceState.get(RECOVERY_BACKLOG_KEY), undefined);
+  assert.equal(readRecoverySlot(h.context.workspaceState, ARMED_KEY).threadId, A);
+  assert.equal(readRecoverySlot(h.context.workspaceState, RECOVERY_BACKLOG_KEY), undefined);
   assert.equal(h.sends.length, 0);
 });
 
@@ -261,9 +261,9 @@ test("an open editor in this window is selected even when a foreign conversation
     windowTabs: [B],
   });
   await h.tick();
-  assert.equal(h.context.workspaceState.get(ARMED_KEY)?.threadId, B);
-  assert.equal(h.context.workspaceState.get(ARMED_KEY).windowScoped, true);
-  assert.equal(h.context.workspaceState.get(RECOVERY_BACKLOG_KEY), undefined);
+  assert.equal(readRecoverySlot(h.context.workspaceState, ARMED_KEY)?.threadId, B);
+  assert.equal(readRecoverySlot(h.context.workspaceState, ARMED_KEY).windowScoped, true);
+  assert.equal(readRecoverySlot(h.context.workspaceState, RECOVERY_BACKLOG_KEY), undefined);
   assert.equal(h.sends.length, 0);
 });
 
@@ -272,8 +272,8 @@ test("promotion of the last legacy backlog entry preserves window scope after it
   const state = createMemoryMemento({ [RECOVERY_BACKLOG_KEY]: [recovery(B)] });
   const h = harness(t, { workspaceState: state, windowTabs: [B] });
   await h.tick();
-  assert.equal(state.get(RECOVERY_BACKLOG_KEY), undefined);
-  assert.equal(state.get(ARMED_KEY).windowScoped, true);
+  assert.equal(readRecoverySlot(state, RECOVERY_BACKLOG_KEY), undefined);
+  assert.equal(readRecoverySlot(state, ARMED_KEY).windowScoped, true);
   attachWindowTabs(h, []);
   h.setRequestHandler((method) => {
     if (method === "account/rateLimits/read") return rateLimits(true);
@@ -282,7 +282,7 @@ test("promotion of the last legacy backlog entry preserves window scope after it
   await h.tick();
   await h.tick();
   assert.equal(h.sends.length, 0);
-  assert.equal(state.get(ARMED_KEY).threadId, B);
+  assert.equal(readRecoverySlot(state, ARMED_KEY).threadId, B);
   assert.equal(await h.controller.selectRecoveryForReview(), false);
 });
 
@@ -304,11 +304,11 @@ test("a scoped active conversation moved during the final RPC cannot reach start
     return true;
   };
   await h.controller.ensureClient();
-  await h.controller.tryAutomaticResume(h.context.workspaceState.get(ARMED_KEY));
+  await h.controller.tryAutomaticResume(readRecoverySlot(h.context.workspaceState, ARMED_KEY));
   assert.equal(reads, 2);
   assert.equal(startCalls, 0);
-  assert.equal(h.context.workspaceState.get(ARMED_KEY).dispatchPending, undefined);
-  assert.equal(h.context.workspaceState.get(ARMED_KEY).windowScoped, true);
+  assert.equal(readRecoverySlot(h.context.workspaceState, ARMED_KEY).dispatchPending, undefined);
+  assert.equal(readRecoverySlot(h.context.workspaceState, ARMED_KEY).windowScoped, true);
   assert.ok(h.logs.some(line => line.includes("moved or closed during final input verification")));
 });
 
@@ -324,13 +324,13 @@ test("a newly discovered editor-backed pending interruption retains scope withou
     throw new Error("Unexpected " + method);
   });
   await h.tick();
-  const candidate = h.context.workspaceState.get("codexAutoResume.pendingQuotaCandidate");
+  const candidate = readRecoverySlot(h.context.workspaceState, "codexAutoResume.pendingQuotaCandidate");
   assert.equal(candidate?.threadId, B);
   assert.equal(candidate?.windowScoped, true);
   attachWindowTabs(h, []);
   await h.tick();
-  assert.equal(h.context.workspaceState.get(ARMED_KEY), undefined);
-  assert.equal(h.context.workspaceState.get("codexAutoResume.pendingQuotaCandidate")?.windowScoped, true);
+  assert.equal(readRecoverySlot(h.context.workspaceState, ARMED_KEY), undefined);
+  assert.equal(readRecoverySlot(h.context.workspaceState, "codexAutoResume.pendingQuotaCandidate")?.windowScoped, true);
 });
 
 function configureEnrollment(h, id = B, mount = true, confirmation = "Open and Enroll") {
@@ -348,10 +348,10 @@ test("explicit sidebar enrollment opens only the requested editor and queues onl
   const h = harness(t, { windowTabs: [] });
   configureEnrollment(h);
   await h.controller.enrollRecoveryConversation();
-  const entries = h.context.workspaceState.get(RECOVERY_BACKLOG_KEY);
+  const entries = readRecoverySlot(h.context.workspaceState, RECOVERY_BACKLOG_KEY);
   assert.deepEqual(entries.map(entry => entry.threadId), [B]);
   assert.equal(entries[0].windowScoped, true);
-  assert.equal(h.context.workspaceState.get(ARMED_KEY).threadId, A);
+  assert.equal(readRecoverySlot(h.context.workspaceState, ARMED_KEY).threadId, A);
   assert.equal(h.sends.length, 0);
   assert.equal(h.vscode.executedCommands.length, 1);
   assert.equal(h.vscode.executedCommands[0].command, "vscode.openWith");
@@ -363,7 +363,7 @@ test("explicit enrollment cannot substitute another conversation if exact editor
   const h = harness(t, { windowTabs: [C] });
   configureEnrollment(h, B, false);
   await h.controller.enrollRecoveryConversation();
-  assert.equal(h.context.workspaceState.get(RECOVERY_BACKLOG_KEY), undefined);
+  assert.equal(readRecoverySlot(h.context.workspaceState, RECOVERY_BACKLOG_KEY), undefined);
   assert.equal(h.requests.length, 0);
   assert.equal(h.sends.length, 0);
 });
@@ -390,7 +390,74 @@ test("enrollment never creates a duplicate backlog record for the exact pending 
   const h = harness(t, { workspaceState: state, windowTabs: [] });
   configureEnrollment(h);
   await h.controller.enrollRecoveryConversation();
-  assert.deepEqual(state.get(pendingKey), { ...pending, windowScoped: true });
-  assert.equal(state.get(RECOVERY_BACKLOG_KEY), undefined);
+  assert.deepEqual(readRecoverySlot(state, pendingKey), { ...pending, windowScoped: true });
+  assert.equal(readRecoverySlot(state, RECOVERY_BACKLOG_KEY), undefined);
   assert.equal(h.sends.length, 0);
+});
+
+const { RECOVERY_STATE_KEY, readRecoveryState } = require("../dist/recoveryState");
+
+test("review promotion commits active and backlog together in one snapshot write", async t => {
+  t.mock.method(Date, "now", () => NOW);
+  const h = harness(t, { active: recovery(A, { recoveryPlan: plan("needs_review") }),
+    backlog: [recovery(B)], windowTabs: [A, B], quickPickIndex: 1 });
+  const storage = h.context.workspaceState;
+  assert.equal(await h.controller.selectRecoveryForReview(), true);
+  const writes = storage.updates.filter(update => update.key === RECOVERY_STATE_KEY);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].value.armed.threadId, B);
+  assert.deepEqual(writes[0].value.backlog.map(entry => entry.threadId), [A]);
+  assert.equal(storage.get(ARMED_KEY).threadId, A, "legacy source remains untouched");
+});
+
+test("failed atomic promotion preserves both records and blocks subsequent sends before reload", async t => {
+  t.mock.method(Date, "now", () => NOW);
+  const h = harness(t, { active: recovery(A, { recoveryPlan: plan("needs_review") }),
+    backlog: [recovery(B)], windowTabs: [A, B], quickPickIndex: 1 });
+  const storage = h.context.workspaceState;
+  const update = storage.update.bind(storage);
+  const mock = t.mock.method(storage, "update", async (key, value) => {
+    if (key === RECOVERY_STATE_KEY) throw new Error("disk write rejected");
+    return update(key, value);
+  });
+  await assert.rejects(h.controller.selectRecoveryForReview(), /disk write rejected/);
+  assert.equal(readRecoveryState(storage).armed.threadId, A);
+  assert.deepEqual(readRecoveryState(storage).backlog.map(entry => entry.threadId), [B]);
+  assert.equal(h.controller.canMonitor(), false);
+  mock.mock.restore();
+  await h.tick();
+  assert.equal(h.sends.length, 0);
+});
+
+test("rejected write after cache mutation is uncertain and cannot authorize dispatch", async t => {
+  t.mock.method(Date, "now", () => NOW);
+  const h = harness(t, { active: recovery(A, { recoveryPlan: plan("needs_review") }),
+    backlog: [recovery(B)], windowTabs: [A, B], quickPickIndex: 1 });
+  const storage = h.context.workspaceState;
+  const update = storage.update.bind(storage);
+  const mock = t.mock.method(storage, "update", async (key, value) => {
+    await update(key, value);
+    if (key === RECOVERY_STATE_KEY) throw new Error("uncertain acknowledgement");
+  });
+  await assert.rejects(h.controller.selectRecoveryForReview(), /uncertain acknowledgement/);
+  assert.equal(storage.get(RECOVERY_STATE_KEY).armed.threadId, B);
+  assert.equal(h.controller.canMonitor(), false);
+  mock.mock.restore();
+  await h.tick();
+  assert.equal(h.sends.length, 0);
+});
+
+test("review rejects a stale selection if recovery changed while picker was open", async t => {
+  t.mock.method(Date, "now", () => NOW);
+  const h = harness(t, { active: recovery(A), backlog: [recovery(B)], windowTabs: [A, B] });
+  const storage = h.context.workspaceState;
+  h.vscode.window.showQuickPick = async items => {
+    const state = readRecoveryState(storage);
+    await storage.update(RECOVERY_STATE_KEY, { ...state, armed: { ...state.armed, dispatchPending: { beforeTurnId: "old", sentAtMs: NOW } } });
+    return items.find(item => item.threadId === B);
+  };
+  assert.equal(await h.controller.selectRecoveryForReview(), false);
+  assert.equal(readRecoveryState(storage).armed.threadId, A);
+  assert.ok(readRecoveryState(storage).armed.dispatchPending);
+  assert.deepEqual(readRecoveryState(storage).backlog.map(item => item.threadId), [B]);
 });

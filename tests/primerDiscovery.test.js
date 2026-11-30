@@ -3,7 +3,7 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { createControllerHarness } = require("./helpers/controllerHarness.js");
+const { createControllerHarness, readRecoverySlot } = require("./helpers/controllerHarness.js");
 const { QUOTA_PRIMER_STATE_KEY } = require("../dist/quotaPrimerState.js");
 const { PRIMER_THREAD_SOURCE } = require("../dist/primerIdentity.js");
 const { writeQuotaPrimerSendJournal } = require("../dist/quotaPrimerSendJournal.js");
@@ -188,7 +188,7 @@ test("clearing a historical Primer pending candidate preserves a simultaneous ar
     },
   });
   await h.tick();
-  assert.deepEqual(h.context.workspaceState.get("codexAutoResume.armed"), realArmed);
-  assert.equal(h.context.workspaceState.get("codexAutoResume.pendingQuotaCandidate"), undefined);
+  assert.deepEqual(readRecoverySlot(h.context.workspaceState, "codexAutoResume.armed"), realArmed);
+  assert.equal(readRecoverySlot(h.context.workspaceState, "codexAutoResume.pendingQuotaCandidate"), undefined);
   assert.equal(h.sends.length, 0);
 });

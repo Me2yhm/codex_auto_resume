@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { createControllerHarness, createMemoryMemento } = require("./helpers/controllerHarness");
+const { createControllerHarness, createMemoryMemento, readRecoverySlot } = require("./helpers/controllerHarness");
 
 const NOW = 1_900_000_000_000;
 const OUTSIDE = "00000000-0000-4000-8000-000000000001";
@@ -65,7 +65,7 @@ test("Remote SSH current-window thread is not hidden by newer unrelated workspac
   await h.tick();
   assert.equal(h.state.get(ARMED)?.threadId, TARGET, h.logs.join("\n"));
   assert.equal(h.sends.length, 0);
-  assert.equal(h.state.get("codexAutoResume.pendingQuotaCandidate"), undefined);
+  assert.equal(readRecoverySlot(h.state, "codexAutoResume.pendingQuotaCandidate"), undefined);
 });
 
 test("Remote SSH custom editor can identify a quota-failed thread even when sourceKinds vscode excludes it", async t => {
@@ -82,7 +82,7 @@ test("a remote conversation without window ownership evidence is not adopted fro
   const h = createRemoteHarness(t, { sourceFilteredHasTarget: false, visible: false });
   await h.tick();
   assert.equal(h.state.get(ARMED), undefined);
-  assert.equal(h.state.get("codexAutoResume.recoveryBacklog.v1"), undefined);
+  assert.equal(readRecoverySlot(h.state, "codexAutoResume.recoveryBacklog.v1"), undefined);
   assert.equal(h.sends.length, 0);
   assert.equal(h.requests.filter(r => r.method === "thread/list" && !r.params.sourceKinds).length, 0);
 });

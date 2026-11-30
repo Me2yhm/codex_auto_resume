@@ -11,7 +11,8 @@ import { buildInteractionTrace, readInteractionTurn } from "./recoveryInteractio
 import { materializePastedTxt, verifyPastedTxtBeforeSend } from "./recoveryAttachments";
 import { classifyQuotaAvailability } from "./quotaAvailability";
 import { RecoveryCoordinator } from "./recoveryCoordination";
-import { RECOVERY_BACKLOG_KEY, enqueueRecovery, readRecoveryBacklog, recoveryQueueSummary, selectNextRecovery } from "./recoveryQueue";
+import { enqueueRecovery, recoveryQueueSummary, selectNextRecovery } from "./recoveryQueue";
+import { RECOVERY_STATE_KEY, readRecoveryState, sameRecoveryState, validateRecoveryState, type RecoveryState } from "./recoveryState";
 import { isPrimerThread } from "./primerIdentity";
 import { readQuotaPrimerSendJournal } from "./quotaPrimerSendJournal";
 import { claimWorkResume, readWorkResumeDispatch } from "./workRecoveryDispatch";
@@ -32,9 +33,7 @@ import {
   ThreadTurnsListResponse,
 } from "./types";
 
-const STATE_KEY = "codexAutoResume.armed";
-const PENDING_QUOTA_CANDIDATE_KEY = "codexAutoResume.pendingQuotaCandidate";
-const RECOVERY_DECISIONS_KEY = "codexAutoResume.recoveryDecisionHistory";
+ const RECOVERY_DECISIONS_KEY = "codexAutoResume.recoveryDecisionHistory";
 const MAX_RECOVERY_DECISIONS = 32;
 
 interface RecoveryDecisionRecord {
@@ -63,6 +62,8 @@ export class AutoResumeController implements vscode.Disposable {
   private coordinationUnavailable = false;
   private reviewingInput = false;
   private enrollingRecovery = false;
+  private stateWriteFailed = false;
+  private stateWriteInProgress = false;
   private client?: CodexRpcClient;
   private timer?: NodeJS.Timeout;
   private running = false;
@@ -132,23 +133,22 @@ export class AutoResumeController implements vscode.Disposable {
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     this.availabilityCandidate = undefined;
-    await this.saveArmed(undefined);
-    await this.context.workspaceState.update(PENDING_QUOTA_CANDIDATE_KEY, undefined);
-    await this.saveBacklog([]);
-    await this.syncRecoveryPriority();
+    await this.saveRecoveryState({ armed: undefined, pending: undefined, backlog: [] });
     this.renderStatus();
     void vscode.window.showInformationMessage("Codex Auto Resume disabled.");
   }
 
   async showStatus(): Promise<void> {
-    const armed = this.armed();
     if (!this.enabled()) {
       void vscode.window.showInformationMessage("Codex Auto Resume is disabled.");
       return;
     }
     let backlog: ArmedResume[];
+    let armed: ArmedResume | undefined;
     try {
-      backlog = this.backlog();
+      const state = this.recoveryState();
+      armed = state.armed;
+      backlog = state.backlog;
     } catch {
       void vscode.window.showWarningMessage("Saved recovery backlog is invalid. Automatic recovery is blocked; inspect the Codex Auto Resume Output and preserve the workspace state.");
       return;
@@ -708,20 +708,47 @@ export class AutoResumeController implements vscode.Disposable {
   }
 
   private canMonitor(): boolean {
-    return this.enabled() && !this.disposed && (this.tickEpoch === undefined || this.tickEpoch === this.lifecycleEpoch);
+    return this.enabled() && !this.disposed && !this.stateWriteFailed &&
+      (this.tickEpoch === undefined || this.tickEpoch === this.lifecycleEpoch);
+  }
+
+  private recoveryState(): RecoveryState {
+    if (this.stateWriteFailed) throw new Error("Recovery state persistence is uncertain; reload before retrying");
+    return readRecoveryState(this.context.workspaceState);
   }
 
   private armed(): ArmedResume | undefined {
-    return this.context.workspaceState.get<ArmedResume>(STATE_KEY);
+    return this.recoveryState().armed;
   }
 
   private backlog(): ArmedResume[] {
-    return readRecoveryBacklog(this.context.workspaceState.get<unknown>(RECOVERY_BACKLOG_KEY));
+    return this.recoveryState().backlog;
+  }
+
+  /** One Memento update commits the whole queue transition. A rejected
+   * write may have changed the extension host's cache, so never dispatch
+   * from it again before reload. This is NOT a cross-host CAS primitive.
+   */
+  private async saveRecoveryState(patch: Partial<RecoveryState>, expected?: RecoveryState): Promise<void> {
+    if (this.stateWriteInProgress) throw new Error("Concurrent recovery state update blocked");
+    const current = this.recoveryState();
+    if (expected && !sameRecoveryState(expected, current)) throw new Error("Recovery state changed before update");
+    const next = validateRecoveryState({ ...current, ...patch, schemaVersion: 1 });
+    this.stateWriteInProgress = true;
+    try {
+      await this.context.workspaceState.update(RECOVERY_STATE_KEY, next);
+    } catch (error) {
+      this.stateWriteFailed = true;
+      this.availabilityCandidate = undefined;
+      throw error;
+    } finally {
+      this.stateWriteInProgress = false;
+    }
+    await this.syncRecoveryPriority();
   }
 
   private async saveBacklog(backlog: ArmedResume[]): Promise<void> {
-    await this.context.workspaceState.update(RECOVERY_BACKLOG_KEY, backlog.length ? backlog : undefined);
-    await this.syncRecoveryPriority();
+    await this.saveRecoveryState({ backlog });
   }
 
   /**
@@ -753,19 +780,17 @@ export class AutoResumeController implements vscode.Disposable {
   }
 
   private pendingQuotaCandidate(): PendingQuotaInterruption | undefined {
-    return this.context.workspaceState.get<PendingQuotaInterruption>(PENDING_QUOTA_CANDIDATE_KEY);
+    return this.recoveryState().pending;
   }
 
   private async savePendingQuotaCandidate(candidate: PendingQuotaInterruption | undefined): Promise<void> {
     if (candidate && !this.canMonitor()) return;
-    await this.context.workspaceState.update(PENDING_QUOTA_CANDIDATE_KEY, candidate);
-    await this.syncRecoveryPriority();
+    await this.saveRecoveryState({ pending: candidate });
   }
 
   private async saveArmed(armed: ArmedResume | undefined): Promise<void> {
     if (armed && !this.canMonitor()) return;
-    await this.context.workspaceState.update(STATE_KEY, armed);
-    await this.syncRecoveryPriority();
+    await this.saveRecoveryState({ armed });
   }
 
   private async syncRecoveryPriority(): Promise<void> {
@@ -989,8 +1014,8 @@ export class AutoResumeController implements vscode.Disposable {
    * Never switch away from a dispatch that could already have been delivered.
    */
   private async selectRecoveryForReview(): Promise<boolean> {
-    const backlog = this.backlog();
-    const current = this.armed();
+    const snapshot = this.recoveryState();
+    const { backlog, armed: current } = snapshot;
     if (!backlog.length) {
       if (!current || this.hasRecoveryWindowEvidence(current)) return true;
       void vscode.window.showWarningMessage("Open the exact saved Codex conversation in this window before reviewing it.");
@@ -1012,15 +1037,14 @@ export class AutoResumeController implements vscode.Disposable {
       description: item.recoveryPlan?.action === "needs_review" ? "Review required" : "Recovery queued",
       threadId: item.threadId,
     })), { placeHolder: "Select a conversation in this window to review its saved input" });
-    if (!selected || !this.windowConversationIds().has(selected.threadId.toLowerCase())) return false;
+    if (!selected || !this.canMonitor() || !this.windowConversationIds().has(selected.threadId.toLowerCase()) ||
+        !sameRecoveryState(snapshot, this.recoveryState())) return false;
     if (current?.threadId === selected.threadId) return true;
     const target = backlog.find(item => item.threadId === selected.threadId);
     if (!target) return false;
-    // Save the outgoing active record in the backlog before replacing it.
     const nextBacklog = [...backlog.filter(item => item.threadId !== target.threadId &&
       item.threadId !== current?.threadId), ...(current ? [current] : [])];
-    await this.saveBacklog(nextBacklog);
-    await this.saveArmed({ ...target, windowScoped: true });
+    await this.saveRecoveryState({ armed: { ...target, windowScoped: true }, backlog: nextBacklog }, snapshot);
     this.availabilityCandidate = undefined;
     return true;
   }
@@ -1197,11 +1221,12 @@ export class AutoResumeController implements vscode.Disposable {
       const rateRead = await this.tryReadRateLimits();
       const limits = rateRead.limits;
       if (!this.canMonitor()) return;
-      let armed = this.armed();
+      const snapshot = this.recoveryState();
+      let armed = snapshot.armed;
       // A review-blocked conversation must not starve other safe conversations.
       // The old active record remains byte-for-byte intact in the backlog.
       const ids = this.windowConversationIds();
-      const backlog = this.backlog();
+      const backlog = snapshot.backlog;
       if (!armed || (armed.recoveryPlan?.action === "needs_review" &&
                      !armed.dispatchPending && !armed.resumeTurnId)) {
         const eligible = backlog.filter(item => ids.has(item.threadId.toLowerCase()) &&
@@ -1213,15 +1238,7 @@ export class AutoResumeController implements vscode.Disposable {
           if (armed) nextBacklog.push(armed);
           const selected: ArmedResume = { ...chosen.selected, windowScoped: true };
           this.availabilityCandidate = undefined;
-          if (armed) {
-            await this.saveBacklog(nextBacklog);
-            await this.saveArmed(selected);
-          } else {
-            // Write the new active record before removing the durable backlog
-            // copy. A crash may leave a duplicate, but can never lose the job.
-            await this.saveArmed(selected);
-            await this.saveBacklog(nextBacklog);
-          }
+          await this.saveRecoveryState({ armed: selected, backlog: nextBacklog }, snapshot);
           armed = selected;
         }
       }
@@ -1231,8 +1248,10 @@ export class AutoResumeController implements vscode.Disposable {
       if (armedIsPrimer || pendingIsPrimer) {
         if (!this.canMonitor()) return;
         this.availabilityCandidate = undefined;
-        if (armedIsPrimer) await this.saveArmed(undefined);
-        if (pendingIsPrimer) await this.savePendingQuotaCandidate(undefined);
+        await this.saveRecoveryState({
+          ...(armedIsPrimer ? { armed: undefined } : {}),
+          ...(pendingIsPrimer ? { pending: undefined } : {}),
+        });
         this.output.appendLine("[auto-resume] cleared a stored Primer recovery target; dedicated Primer threads are excluded from work recovery");
         return;
       }
@@ -1265,7 +1284,10 @@ export class AutoResumeController implements vscode.Disposable {
             rateRead.ok,
           );
           if (resolution === "armed") return;
-          if (resolution === "pending" && pending.reason) return;
+          if (resolution === "pending" && (pending.reason || !this.hasRecoveryWindowEvidence(pending))) {
+            if (this.canMonitor()) await this.collectWindowRecoveries(limits);
+            return;
+          }
         }
 
         const interrupted = await this.findInterruptedThread(limits, rateRead.ok);
@@ -1385,8 +1407,7 @@ export class AutoResumeController implements vscode.Disposable {
         interruptedTurnId: candidate.turnId,
         ...(candidate.windowScoped ? { windowScoped: true } : {}),
       };
-      await this.saveArmed(record);
-      await this.savePendingQuotaCandidate(undefined);
+      await this.saveRecoveryState({ armed: record, pending: undefined });
       this.output.appendLine(
         `[auto-resume] account quota is already available for previously quota-failed thread ${candidate.threadId}; promoting the saved candidate for availability confirmation`,
       );
@@ -1417,8 +1438,10 @@ export class AutoResumeController implements vscode.Disposable {
       interruptedTurnId: turn.id,
       ...(windowScoped ? { windowScoped: true } : {}),
     };
-    await this.saveArmed(record);
-    await this.savePendingQuotaCandidate(undefined);
+    const pending = this.pendingQuotaCandidate();
+    await this.saveRecoveryState({ armed: record,
+      ...(pending?.threadId.toLowerCase() === record.threadId.toLowerCase() ? { pending: undefined } : {}),
+    });
     this.output.appendLine(
       `[auto-resume] armed thread ${record.threadId} from turn ${turn.id}; reason=${record.reason}; backend reset ${new Date(resetAtMs).toISOString()}; actual quota availability will be independently confirmed before resuming`,
     );
@@ -1613,7 +1636,8 @@ export class AutoResumeController implements vscode.Disposable {
     }
     if (!sent) {
       await claim.releaseUnsent();
-      if (this.canMonitor() && this.armed()?.dispatchPending?.sentAtMs === pending.dispatchPending!.sentAtMs) {
+      if (this.canMonitor() && this.armed()?.dispatchPending?.hostClaimToken === claim.record.token &&
+          this.armed()?.threadId === armed.threadId) {
         const deferred: ArmedResume = { ...pending, replayAttempts: armed.replayAttempts, dispatchPending: undefined };
         const ids = this.windowConversationIds();
         const backlog = this.backlog();
@@ -1623,8 +1647,9 @@ export class AutoResumeController implements vscode.Disposable {
         if (anotherReady) {
           // Definitive no-owner is known-unsent. Yield so another independent
           // conversation can proceed, but do not drop the original recovery.
-          await this.saveBacklog([...backlog.filter(item => item.threadId !== armed.threadId), deferred]);
-          await this.saveArmed(undefined);
+          await this.saveRecoveryState({ armed: undefined,
+            backlog: [...backlog.filter(item => item.threadId !== armed.threadId), deferred],
+          });
           this.output.appendLine(`[auto-resume] no UI owner for ${armed.threadId}; deferred it behind another window-visible recovery`);
         } else {
           await this.saveArmed(deferred);
@@ -2272,15 +2297,17 @@ export class AutoResumeController implements vscode.Disposable {
       this.statusBar.tooltip = "Codex Auto Resume is disabled";
       return;
     }
-    const armed = this.armed();
+    let armed: ArmedResume | undefined;
     let queued: number;
     try {
-      queued = this.backlog().length;
+      const state = this.recoveryState();
+      armed = state.armed;
+      queued = state.backlog.length;
     } catch {
       // Damaged state must not crash extension activation or be silently
       // discarded. Show a warning and leave the saved bytes untouched.
       this.statusBar.text = "$(warning) Codex Resume: Queue Invalid";
-      this.statusBar.tooltip = "Saved recovery backlog is invalid; no automatic recovery will run. Inspect Output.";
+      this.statusBar.tooltip = "Saved recovery state is invalid or its persistence is uncertain; no automatic recovery will run. Inspect Output.";
       return;
     }
     if (!armed) {
