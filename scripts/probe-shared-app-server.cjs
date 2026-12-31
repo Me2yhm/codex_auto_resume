@@ -130,7 +130,9 @@ function childProcess(binary, args, env, cwd) {
   const child = spawn(binary, args, { env, cwd, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
   // Keep only a bounded private diagnostic tail. Never print arbitrary
   // stderr, response payloads, full IDs, or home paths to the report.
-  const row = { child, stderr: "", exited: false, exitCode: null };
+  const row = { child, stdout: "", stderr: "", exited: false, exitCode: null };
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", chunk => { row.stdout = (row.stdout + chunk).slice(-8192); });
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", chunk => { row.stderr = (row.stderr + chunk).slice(-8192); });
   row.done = new Promise(resolve => {

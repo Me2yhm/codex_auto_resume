@@ -10,6 +10,7 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
 function json(file,obj){fs.writeFileSync(file,JSON.stringify(obj,null,2),{flag:"wx"});}
 function read(file){try{return JSON.parse(fs.readFileSync(file,"utf8"));}catch{return undefined;}}
 function file(file){try{return fs.statSync(file).isFile();}catch{return false;}}
+function redactDiagnostic(value){return String(value||"").slice(-2500).replaceAll(process.env.USERPROFILE||"<home>","<user-home>").replace(/[0-9a-f]{32,}/gi,"<redacted-id>").replace(/https?:\/\/\S+/g,"<url>");}
 async function until(fn,timeout=30000){const end=Date.now()+timeout;while(Date.now()<end){const value=fn();if(value)return value;await delay(200);}return undefined;}
 function runSync(binary,args,options={}){
   const res=spawnSync(binary,args,{...options,windowsHide:true,shell:false,timeout:120000});
@@ -93,7 +94,7 @@ async function run(code,official){
     ide.child.stdout.resume();
     const observed=await until(()=>read(path.join(root,"ide-ready.json"))||read(path.join(root,"ide-driver-report.json"))||(ide.exited?{stage:"ide_exited"}:undefined),65000);
     report.driver=observed;
-    if (ide.exited) { report.ideExitCode=ide.exitCode; report.ideStderrPresent=Boolean(ide.stderr); report.ideStderrCategory=ide.stderr ? classify(ide.stderr) : "none"; report.ideStderrSignals=["fatal_error","extension_host","sandbox","authentication","cli","crash","permission"].filter(x=>new RegExp(x.replace("_","[-_ ]"),"i").test(ide.stderr)); }
+    if (ide.exited) { report.ideExitCode=ide.exitCode; report.ideStderrPresent=Boolean(ide.stderr); report.ideStderrCategory=ide.stderr ? classify(ide.stderr) : "none"; report.ideStderrSignals=["fatal_error","extension_host","sandbox","authentication","cli","crash","permission","error","failed","not found","access denied"].filter(x=>new RegExp(x.replace("_","[-_ ]"),"i").test(ide.stderr)); report.ideStdoutSignals=["fatal_error","extension_host","sandbox","authentication","cli","crash","permission","error","failed","not found","access denied"].filter(x=>new RegExp(x.replace("_","[-_ ]"),"i").test(ide.stdout)); report.ideStderrPreview=redactDiagnostic(ide.stderr); report.ideStdoutPreview=redactDiagnostic(ide.stdout); }
     report.stage="external_turn_gate";
     if(observed?.checks?.officialActivated&&observed?.checks?.initialized&&observed?.checks?.exactEditor&&
         observed?.checks?.exactResponse&&observed?.checks?.exactSubscription&&observed?.checks?.bindingObserved){
