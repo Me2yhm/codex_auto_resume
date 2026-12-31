@@ -127,7 +127,7 @@ async function run(code,official){
     report.stage="complete";
     // Test driver exits VS Code; wait briefly before scoped cleanup.
     await until(()=>ide.exited,5000);
-  }catch(error){report.category=classify(error.message);}
+  }catch(error){report.category=classify(error.message); if(server){report.serverExitCode=server.exitCode;report.serverStderrPresent=Boolean(server.stderr);report.serverStderrPreview=redactDiagnostic(server.stderr);report.serverStdoutPreview=redactDiagnostic(server.stdout);}}
   finally{
     // If the test host failed to exit, target only the process tree this
     // invocation actually created, never the production VS Code instance.
