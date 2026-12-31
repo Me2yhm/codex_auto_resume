@@ -93,6 +93,7 @@ async function run(code,official){
     ide.child.stdout.resume();
     const observed=await until(()=>read(path.join(root,"ide-ready.json"))||read(path.join(root,"ide-driver-report.json"))||(ide.exited?{stage:"ide_exited"}:undefined),65000);
     report.driver=observed;
+    if (ide.exited) { report.ideExitCode=ide.exitCode; report.ideStderrPresent=Boolean(ide.stderr); report.ideStderrCategory=ide.stderr ? classify(ide.stderr) : "none"; report.ideStderrSignals=["fatal_error","extension_host","sandbox","authentication","cli","crash","permission"].filter(x=>new RegExp(x.replace("_","[-_ ]"),"i").test(ide.stderr)); }
     report.stage="external_turn_gate";
     if(observed?.checks?.officialActivated&&observed?.checks?.initialized&&observed?.checks?.exactEditor&&
         observed?.checks?.exactResponse&&observed?.checks?.exactSubscription&&observed?.checks?.bindingObserved){
