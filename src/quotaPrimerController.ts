@@ -1,6 +1,7 @@
 import * as os from "os";
 import * as vscode from "vscode";
 import { classifyQuotaAvailability } from "./quotaAvailability";
+import { OfficialUiPreSendUnavailable } from "./officialUiTransportError";
 import { redactDiagnostic } from "./diagnosticRedaction";
 import { PRIMER_THREAD_SOURCE } from "./primerIdentity";
 import { CodexRpcClient } from "./codexRpcClient";
@@ -840,14 +841,21 @@ export class QuotaPrimerController implements vscode.Disposable {
       // this thread. If it does, send through that owner without surfacing the
       // conversation, so automatic priming stays invisible to the user.
       await hooks.beforeDispatch(state.threadId, before?.id);
-      const sentSilently = await trySendTurnThroughExistingOfficialOwner(
-        state.threadId,
-        prompt,
-        this.output,
-        logPrefix,
-        { model: model.model, effort: model.effort },
-        () => hooks.beforeStartTurn(state.threadId!),
-      );
+      let sentSilently: boolean;
+      try {
+        sentSilently = await trySendTurnThroughExistingOfficialOwner(
+          state.threadId,
+          prompt,
+          this.output,
+          logPrefix,
+          { model: model.model, effort: model.effort },
+          () => hooks.beforeStartTurn(state.threadId!),
+        );
+      } catch (error) {
+        if (!(error instanceof OfficialUiPreSendUnavailable)) throw error;
+        await hooks.rejected();
+        throw new PrimerSuppressed("official UI ownership unavailable; cannot prove a reused Primer thread has no owner");
+      }
       if (sentSilently) {
         await hooks.accepted();
         const turn = await this.waitForUiPrimerTurn(
@@ -886,14 +894,21 @@ export class QuotaPrimerController implements vscode.Disposable {
           // writer lock. Surface the exact thread only as the final recovery
           // path, then route through the official owner.
           await hooks.beforeDispatch(state.threadId, before?.id);
-          const sent = await sendTurnThroughOfficialCodexUi(
-            state.threadId,
-            prompt,
-            this.output,
-            logPrefix,
-            { model: model.model, effort: model.effort },
-            () => hooks.beforeStartTurn(state.threadId!),
-          );
+          let sent: boolean;
+          try {
+            sent = await sendTurnThroughOfficialCodexUi(
+              state.threadId,
+              prompt,
+              this.output,
+              logPrefix,
+              { model: model.model, effort: model.effort },
+              () => hooks.beforeStartTurn(state.threadId!),
+            );
+          } catch (error) {
+            if (!(error instanceof OfficialUiPreSendUnavailable)) throw error;
+            await hooks.rejected();
+            throw new PrimerSuppressed("official UI transport unavailable after Primer writer conflict");
+          }
           if (sent) {
             await hooks.accepted();
             const turn = await this.waitForUiPrimerTurn(

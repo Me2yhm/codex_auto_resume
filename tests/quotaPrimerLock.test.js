@@ -123,3 +123,53 @@ test("a creator paused before its owner write cannot overwrite or remove a succe
   assert.equal(await tryAcquireQuotaPrimerSendLock(root, output), undefined);
   await successor.release();
 });
+
+test("sharing violation with no proven retirement keeps the stale lock protected", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "codex-primer-lock-denied-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const output = { appendLine() {} };
+  const original = await tryAcquireQuotaPrimerSendLock(root, output);
+  const lockPath = path.join(root, "quota-primer-send.lock");
+  const ownerPath = path.join(lockPath, "owner.json");
+  const owner = JSON.parse(await fs.readFile(ownerPath, "utf8"));
+  const old = Date.now() - 10 * 60_000;
+  const saved = JSON.stringify({ ...owner, pid: 2_147_483_647, acquiredAtMs: old });
+  await fs.writeFile(ownerPath, saved);
+  await fs.utimes(lockPath, old / 1000, old / 1000);
+  let renames = 0;
+  const mock = t.mock.method(fs, "rename", async () => {
+    renames++;
+    throw Object.assign(new Error("sharing violation"), { code: "EPERM" });
+  });
+  assert.equal(await tryAcquireQuotaPrimerSendLock(root, output), undefined);
+  assert.equal(renames, 5);
+  assert.equal(await fs.readFile(ownerPath, "utf8"), saved);
+  mock.mock.restore();
+  await original.release();
+});
+
+test("a Windows-style retirement collision requires the matching durable fence", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "codex-primer-lock-collision-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const output = { appendLine() {} };
+  const original = await tryAcquireQuotaPrimerSendLock(root, output);
+  const lockPath = path.join(root, "quota-primer-send.lock");
+  const ownerPath = path.join(lockPath, "owner.json");
+  const owner = JSON.parse(await fs.readFile(ownerPath, "utf8"));
+  const old = Date.now() - 10 * 60_000;
+  await fs.writeFile(ownerPath, JSON.stringify({ ...owner, pid: 2_147_483_647, acquiredAtMs: old }));
+  await fs.utimes(lockPath, old / 1000, old / 1000);
+  const rename = fs.rename;
+  const mock = t.mock.method(fs, "rename", async (source, target) => {
+    // Another contender has moved the same fenced directory by the time
+    // this contender receives the Windows collision error.
+    await rename(source, target);
+    throw Object.assign(new Error("destination already exists"), { code: "EPERM" });
+  });
+  const successor = await tryAcquireQuotaPrimerSendLock(root, output);
+  mock.mock.restore();
+  assert.ok(successor);
+  await original.release();
+  assert.equal(await tryAcquireQuotaPrimerSendLock(root, output), undefined);
+  await successor.release();
+});

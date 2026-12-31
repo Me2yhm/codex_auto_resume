@@ -3,7 +3,7 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { createControllerHarness } = require("./helpers/controllerHarness.js");
+const { createControllerHarness, readRecoverySlot } = require("./helpers/controllerHarness.js");
 
 const ARMED_KEY = "codexAutoResume.armed";
 const PENDING_KEY = "codexAutoResume.pendingQuotaCandidate";
@@ -71,8 +71,8 @@ function harness(t, options = {}) {
   return Object.assign(h, {
     setQuota(value) { response = value; },
     setTurns(value) { turns = value; },
-    state: () => h.context.workspaceState.get(ARMED_KEY),
-    pending: () => h.context.workspaceState.get(PENDING_KEY),
+    state: () => readRecoverySlot(h.context.workspaceState, ARMED_KEY),
+    pending: () => readRecoverySlot(h.context.workspaceState, PENDING_KEY),
   });
 }
 

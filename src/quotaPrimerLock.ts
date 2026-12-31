@@ -96,15 +96,38 @@ async function retireStaleLock(lockPath: string, output: LockOutput): Promise<bo
     if (code === "ENOENT") return true;
     if (code !== "EEXIST") throw error;
   }
-  try {
-    await fs.rename(lockPath, retiredPath);
-    output.appendLine("[quota-primer] retired stale same-host send lock left by an earlier extension host");
-    return true;
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "EEXIST" || code === "ENOTEMPTY") return true;
-    throw error;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      await fs.rename(lockPath, retiredPath);
+      output.appendLine("[quota-primer] retired stale same-host send lock left by an earlier extension host");
+      return true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "EEXIST" || code === "ENOTEMPTY") return true;
+      if (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY") throw error;
+      // Windows may report a sharing violation or an existing nonempty
+      // destination as EPERM. Only a verified retirement fence establishes
+      // that another contender won. Otherwise keep the original lock protected.
+      try {
+        const fence = await fs.readFile(path.join(retiredPath, ".retired-fence"), "utf8");
+        return fence === identity;
+      } catch (readError) {
+        if ((readError as NodeJS.ErrnoException).code !== "ENOENT") return false;
+      }
+      try {
+        const current = await fs.stat(lockPath);
+        const currentIdentity = createHash("sha256")
+          .update(`${current.dev}:${current.ino}:${current.birthtimeMs}`)
+          .digest("hex");
+        if (!current.isDirectory() || currentIdentity !== identity) return false;
+      } catch {
+        return false;
+      }
+      if (attempt < 4) await new Promise<void>(resolve => setImmediate(resolve));
+    }
   }
+  output.appendLine("[quota-primer] stale lock retirement remains blocked; no primer send lock acquired");
+  return false;
 }
 
 async function readOwner(lockPath: string): Promise<LockOwner | undefined> {

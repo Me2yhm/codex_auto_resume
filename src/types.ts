@@ -83,6 +83,8 @@ export interface ThreadTurnsListResponse {
 }
 
 export interface ArmedResume {
+  /** Discovered or selected from a verified custom-editor tab. Recheck before any IPC send. */
+  windowScoped?: true;
   recoveryPlan?: RecoveryPlan;
   replayAttempts?: number;
   replaySourceTurnId?: string;
@@ -107,6 +109,7 @@ export interface ArmedResume {
 }
 
 export interface PendingQuotaInterruption {
+  windowScoped?: true;
   threadId: string;
   cwd: string;
   turnId: string;

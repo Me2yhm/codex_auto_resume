@@ -40,9 +40,19 @@ function createVscodeMock(options = {}) {
     },
   });
 
+  const TabInputCustom = class {
+    constructor(id) {
+      this.viewType = "chatgpt.conversationEditor";
+      this.uri = { scheme: "openai-codex", authority: "route", path: `/local/${id}` };
+    }
+  };
+
   return {
     configuration,
     statusBars,
+    env: { remoteName: options.remoteName ?? undefined },
+    extensions: { getExtension: () => undefined },
+    TabInputCustom,
     messages,
     executedCommands: commands,
     StatusBarAlignment: { Left: 1, Right: 2 },
@@ -59,6 +69,11 @@ function createVscodeMock(options = {}) {
       },
       async showWarningMessage(message) {
         messages.push({ type: "warning", message });
+      },
+      async showQuickPick(items) {
+        const selected = items[options.quickPickIndex ?? 0];
+        messages.push({ type: "quick-pick", message: selected?.label ?? "<none>" });
+        return selected;
       },
     },
     workspace: {
@@ -112,6 +127,7 @@ function createControllerHarness(options = {}) {
     workspaceState: options.workspaceState ?? createMemoryMemento(options.workspaceValues),
     globalState: options.globalState ?? createMemoryMemento(options.globalValues),
     globalStorageUri: vscode.Uri.file(options.globalStoragePath ?? "/unused-test-storage"),
+    ...(options.workspaceStoragePath ? { storageUri: vscode.Uri.file(options.workspaceStoragePath) } : {}),
     subscriptions: [],
   };
   const logs = [];
@@ -196,4 +212,25 @@ function createControllerHarness(options = {}) {
   };
 }
 
-module.exports = { createControllerHarness, createMemoryMemento, createVscodeMock, loadWithMocks };
+// Read/write effective recovery slots in fixtures that predate the single
+// snapshot. The real in-memory Memento remains unmodified so atomic-write
+// and migration tests can inspect its raw keys and update history.
+const recoveryStateKey = "codexAutoResume.recoveryState.v1";
+const recoverySlots = {
+  "codexAutoResume.armed": "armed",
+  "codexAutoResume.pendingQuotaCandidate": "pending",
+  "codexAutoResume.recoveryBacklog.v1": "backlog",
+};
+function readRecoverySlot(storage, key) {
+  const snapshot = storage.get(recoveryStateKey);
+  if (!snapshot || !recoverySlots[key]) return storage.get(key);
+  const value = snapshot[recoverySlots[key]];
+  return recoverySlots[key] === "backlog" && !value?.length ? undefined : value;
+}
+async function writeRecoverySlot(storage, key, value) {
+  const snapshot = storage.get(recoveryStateKey);
+  if (!snapshot || !recoverySlots[key]) return storage.update(key, value);
+  await storage.update(recoveryStateKey, { ...snapshot, [recoverySlots[key]]: value });
+}
+module.exports = { createControllerHarness, createMemoryMemento, createVscodeMock, loadWithMocks,
+  readRecoverySlot, writeRecoverySlot };

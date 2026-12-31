@@ -111,7 +111,19 @@ export class RecoveryCoordinator {
     const temporaryPath = `${this.leasePath}.${randomUUID()}.tmp`;
     try {
       await fs.writeFile(temporaryPath, JSON.stringify(lease), { encoding: "utf8", mode: 0o600 });
-      await fs.rename(temporaryPath, this.leasePath);
+      // The registry reader or filesystem scanner can briefly hold the old
+      // lease open on Windows. Retry only the atomic replacement; never unlink
+      // the published lease or write it in place to work around contention.
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          await fs.rename(temporaryPath, this.leasePath);
+          break;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (attempt >= 7 || !["EPERM", "EACCES", "EBUSY"].includes(code ?? "")) throw error;
+          await new Promise<void>(resolve => setImmediate(resolve));
+        }
+      }
     } finally {
       await fs.rm(temporaryPath, { force: true });
     }

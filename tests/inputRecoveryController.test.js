@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { createControllerHarness } = require('./helpers/controllerHarness');
+const { createControllerHarness, readRecoverySlot, writeRecoverySlot } = require('./helpers/controllerHarness');
 const KEY = 'codexAutoResume.armed';
 const NOW = 1_900_000_000_000;
 const THREAD = 'input-aware-work';
@@ -55,7 +55,7 @@ function setup(t, options = {}) {
   t.after(h.dispose);
   return Object.assign(h, {
     sent, previews,
-    state: () => h.context.workspaceState.get(KEY),
+    state: () => readRecoverySlot(h.context.workspaceState, KEY),
     advance(ms = 10000) { now += ms; },
     setTurns(value) { turns = value; },
     setQuota(value) { rates = value; },
@@ -166,7 +166,7 @@ test('replayed input that later performs work and exhausts quota is reclassified
   const h = setup(t, { policy: 'replayStableUserOnly' });
   await h.tick(); h.advance(); await h.tick(); h.advance(); await h.tick();
   const attempted = { ...h.state(), resumeTurnId: 'executed-replay', dispatchPending: undefined };
-  await h.context.workspaceState.update(KEY, attempted);
+  await writeRecoverySlot(h.context.workspaceState, KEY, attempted);
   h.setTurns([turn('executed-replay', true)]);
   h.setQuota(quota(false)); h.advance(); await h.tick();
   assert.equal(h.state().interruptedTurnId, 'executed-replay');
@@ -597,7 +597,7 @@ test('Review in-flight warning is explicit; a parallel Inspect is read-only and 
 
 test('Review without an Armed target reports absence rather than incorrectly claiming in-flight', async t => {
   const h = setup(t, { available: false });
-  await h.context.workspaceState.update(KEY, undefined);
+  await writeRecoverySlot(h.context.workspaceState, KEY, undefined);
   await h.controller.reviewRecoveryInput();
   assert.equal(h.previews.length, 0);
   assert.ok(h.vscode.messages.some(x => x.message.includes('no Armed recovery target')));
@@ -683,7 +683,7 @@ test('old persisted multiple-input Review is repaired on next poll after install
     inputs: [], evidence: [], stale: false,
     stableSinceMs: NOW - 60000, observedAtMs: NOW - 30000,
   };
-  await h.context.workspaceState.update(KEY, { ...h.state(), recoveryPlan: former });
+  await writeRecoverySlot(h.context.workspaceState, KEY, { ...h.state(), recoveryPlan: former });
   await h.tick();
   assert.equal(h.state().recoveryPlan.action, 'continue');
   assert.equal(h.state().recoveryPlan.reason, 'replayed_input_followed_by_execution');
@@ -742,7 +742,7 @@ test('G4 context compaction reclassifies previous unknown-item Review and sends 
     stableSinceMs: NOW - 30_000, observedAtMs: NOW - 10_000,
     stale: false,
   };
-  await h.context.workspaceState.update(KEY, { ...h.state(), recoveryPlan: prior });
+  await writeRecoverySlot(h.context.workspaceState, KEY, { ...h.state(), recoveryPlan: prior });
   await h.tick();
   assert.equal(h.state().recoveryPlan.action, 'continue');
   assert.equal(h.state().recoveryPlan.reason, 'recorded_execution_after_input');
@@ -779,7 +779,7 @@ test('Windows second quota with clock.sleep reclassifies saved Review and sends 
     fingerprint: recoveryFingerprint({ turns: [source], complete: true }),
     stableSinceMs: NOW - 30_000, observedAtMs: NOW - 10_000, stale: false,
   };
-  await h.context.workspaceState.update(KEY, { ...h.state(), recoveryPlan: previous });
+  await writeRecoverySlot(h.context.workspaceState, KEY, { ...h.state(), recoveryPlan: previous });
   await h.tick();
   assert.equal(h.state().recoveryPlan.action, 'continue');
   assert.equal(h.state().recoveryPlan.reason, 'recorded_execution_after_input');
@@ -962,7 +962,7 @@ test('Inspect Recovery Interactions only reads the pinned source turn and never 
 
 test('Inspect Recovery Interactions fails safely without a saved source turn', async t => {
   const h = setup(t, { available: false });
-  await h.context.workspaceState.update(KEY, undefined);
+  await writeRecoverySlot(h.context.workspaceState, KEY, undefined);
   const updates = h.context.workspaceState.updates.length;
   await h.controller.inspectRecoveryInteractions();
   assert.equal(h.previews.length, 0);
@@ -994,7 +994,7 @@ test('read-only interaction diagnosis can inspect a saved ambiguous historical s
   const source = turn('past-ambiguous-turn', true);
   source.items.push({ type: 'agentMessage', questions: [{ requestId: 'SECRET_REQUEST_ID' }] });
   const h = setup(t, { turns: [source] });
-  await h.context.workspaceState.update(KEY, undefined);
+  await writeRecoverySlot(h.context.workspaceState, KEY, undefined);
   await h.context.workspaceState.update('codexAutoResume.recoveryDecisionHistory', [{
     observedAtMs: NOW - 60000, threadId: THREAD, sourceTurnId: source.id,
     action: 'needs_review', reason: 'unanswered_question_or_approval',
@@ -1016,4 +1016,176 @@ test('read-only interaction diagnosis can inspect a saved ambiguous historical s
   assert.equal(JSON.stringify(h.context.workspaceState.get(
     'codexAutoResume.recoveryDecisionHistory')), previous);
   assert.equal(h.sent.length, 0);
+});
+
+
+test('Review offers exact late-answer replay when prior work happened before quota failure', async t => {
+  const source = turn('late-answer');
+  source.items.push(
+    { type: 'fileChange', id: 'already-edited', status: 'completed', changes: [{ path: 'previous-edit' }] },
+    { type: 'agentMessage', id: 'scope-q', text: 'Confirm historical range?', questions: [{ id: 'scope' }] },
+    user('reply', '批准上述历史查询范围'),
+  );
+  const h = setup(t, { turns: [source], available: false });
+  await h.tick();
+  assert.equal(h.state().recoveryPlan.reason, 'multiple_unresolved_inputs');
+  assert.equal(h.state().recoveryPlan.candidate, 'replay_input');
+  assert.equal(h.sent.length, 0);
+  h.choose(choices => {
+    assert.deepEqual(choices, ['Replay latest saved answer only after quota recovery']);
+    return choices[0];
+  });
+  await h.controller.reviewRecoveryInput();
+  const saved = h.state().recoveryPlan;
+  assert.equal(saved.action, 'replay_input');
+  assert.equal(saved.reason, 'user_confirmed_latest_answer_replay');
+  assert.deepEqual(saved.manualReplayInput, { turnId: source.id, messageId: 'reply' });
+  assert.equal(saved.inputs.length, 2);
+  assert.equal(h.sent.length, 0);
+  h.setQuota(quota(true));
+  h.advance(); await h.tick(); assert.equal(h.sent.length, 0);
+  h.advance(); await h.tick();
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.sent[0].prompt, '批准上述历史查询范围');
+  assert.equal(h.sent[0].threadId, THREAD);
+  assert.deepEqual(h.sent[0].overrides, {});
+  h.advance(60000); await h.tick();
+  assert.equal(h.sent.length, 1);
+});
+
+test('late-answer manual approval must be invalidated if a new permission arrives during Review', async t => {
+  const source = turn('reply-guard');
+  source.items.push({ type: 'commandExecution', status: 'completed' },
+    { type: 'agentMessage', text: 'Confirm scope?' }, user('last-answer', 'Yes'));
+  const h = setup(t, { turns: [source], available: false });
+  await h.tick();
+  h.choose(choices => {
+    assert.deepEqual(choices, ['Replay latest saved answer only after quota recovery']);
+    source.items.splice(-1, 0, { type: 'dynamicToolCall', tool: 'request_permissions', status: 'inProgress' });
+    return choices[0];
+  });
+  await h.controller.reviewRecoveryInput();
+  assert.equal(h.state().recoveryPlan.action, 'needs_review');
+  assert.equal(h.sent.length, 0);
+});
+
+
+function structuredQuestionReply(messageId, callId, question, answer) {
+  const tag = 'send_user_message_question_reply';
+  return user(messageId, '<' + tag + '>\n' + JSON.stringify([
+    { questionItemId: JSON.stringify(['request_user_input_async', callId, 0]), question, answer },
+  ]) + '\n</' + tag + '>\n');
+}
+
+function multiQuestionTurn() {
+  const t = turn('multi-question');
+  t.items.push(
+    { type: 'fileChange', status: 'completed', id: 'already-edited', changes: [{ path: 'already-edited' }] },
+    { type: 'agentMessage', text: 'Please append the log line.', questions: [{ id: 'Q1' }] },
+    { type: 'dynamicToolCall', id: 'call_first', tool: 'request_user_input_async', status: 'completed' },
+    structuredQuestionReply('first-reply', 'call_first', 'Append diagnostic log to file?', 'Done'),
+    { type: 'agentMessage', text: 'Log confirmed. Starting the next check.' },
+    { type: 'commandExecution', status: 'completed', id: 'recorded-work' },
+    { type: 'agentMessage', text: 'Confirm historic range?', questions: [{ id: 'Q2' }] },
+    { type: 'dynamicToolCall', id: 'call_last', tool: 'request_user_input_async', status: 'inProgress' },
+    structuredQuestionReply('last-reply', 'call_last',
+      'Do you authorize the read-only query over the historical range?', '批准上述历史查询范围'),
+    { type: 'sleep', durationMs: 500 },
+  );
+  return t;
+}
+
+test('Review shows human-only Continue for the third native question reply, and dispatches no raw envelope', async t => {
+  const source = multiQuestionTurn();
+  const h = setup(t, { turns: [source], available: false, policy: 'replayStableUserOnly' });
+  await h.tick();
+  assert.equal(h.state().recoveryPlan.reason, 'multiple_unresolved_inputs');
+  assert.equal(h.state().recoveryPlan.inputs.length, 3);
+  assert.equal(h.state().recoveryPlan.manualReplyKind, 'structured_question_reply');
+  let dialogShown = false;
+  h.choose((choices) => {
+    dialogShown = true;
+    assert.deepEqual(choices, ['Continue using last saved question answer after quota recovery']);
+    return choices[0];
+  });
+  await h.controller.reviewRecoveryInput();
+  assert.equal(dialogShown, true);
+  const saved = h.state().recoveryPlan;
+  assert.equal(saved.action, 'replay_input');
+  assert.equal(saved.reason, 'user_confirmed_last_structured_answer_continue');
+  assert.deepEqual(saved.manualReplayInput, { turnId: source.id, messageId: 'last-reply' });
+  assert.equal(h.sent.length, 0);
+
+  h.setQuota(quota(true));
+  h.advance(); await h.tick();
+  assert.equal(h.sent.length, 0);
+  h.advance(); await h.tick();
+  assert.equal(h.sent.length, 1);
+  const { prompt, threadId, overrides } = h.sent[0];
+  assert.equal(threadId, THREAD);
+  assert.match(prompt, /批准上述历史查询范围/);
+  assert.match(prompt, /Do you authorize the read-only query/);
+  assert.equal(prompt.includes('<send_user_message_question_reply>'), false);
+  assert.equal(prompt.includes('Append diagnostic log to file'), false);
+  assert.equal(prompt.includes('Full original prompt'), false);
+  assert.deepEqual(overrides, {});
+  h.advance(60000); await h.tick();
+  assert.equal(h.sent.length, 1);
+});
+
+test('Review does not approve a third native answer if a new permission appears while the modal is open', async t => {
+  const source = multiQuestionTurn();
+  const h = setup(t, { turns: [source], available: false });
+  await h.tick();
+  h.choose(choices => {
+    assert.deepEqual(choices, ['Continue using last saved question answer after quota recovery']);
+    source.items.splice(-2, 0,
+      { type: 'dynamicToolCall', tool: 'request_approval', status: 'inProgress', id: 'new-approval' });
+    return choices[0];
+  });
+  await h.controller.reviewRecoveryInput();
+  assert.equal(h.sent.length, 0);
+  assert.equal(h.state().recoveryPlan.action, 'needs_review');
+});
+
+test('manual final question answer is fingerprint-bound across reload and duplicate sends remain fenced', async t => {
+  const source = multiQuestionTurn();
+  const h = setup(t, { turns: [source], available: false });
+  await h.tick();
+  h.choose(choices => choices[0]);
+  await h.controller.reviewRecoveryInput();
+  const approved = JSON.parse(JSON.stringify(h.state()));
+  h.dispose();
+  const next = setup(t, { turns: [source], available: false, armed: approved });
+  await next.tick();
+  assert.equal(next.state().recoveryPlan.action, 'replay_input');
+  assert.equal(next.state().recoveryPlan.manualReplyKind, 'structured_question_reply');
+  assert.equal(next.sent.length, 0);
+  next.setQuota(quota(true));
+  next.advance(); await next.tick();
+  next.advance(); await next.tick();
+  assert.equal(next.sent.length, 1);
+  next.advance(60000); await next.tick();
+  assert.equal(next.sent.length, 1);
+});
+
+
+test('unsupported multiple native replies show an explanation and safe read-only Inspect choice', async t => {
+  const source = multiQuestionTurn();
+  source.items.splice(-2, 0, { type: 'dynamicToolCall', id: 'unrelated-permission',
+    tool: 'request_permissions', status: 'inProgress' });
+  const h = setup(t, { turns: [source], available: false });
+  await h.tick();
+  assert.equal(h.state().recoveryPlan.action, 'needs_review');
+  assert.equal(h.state().recoveryPlan.candidate, undefined);
+  let shown = false;
+  h.choose(choices => {
+    shown = true;
+    assert.deepEqual(choices, ['Inspect question/approval evidence (read-only)']);
+    return undefined;
+  });
+  await h.controller.reviewRecoveryInput();
+  assert.equal(shown, true);
+  assert.equal(h.sent.length, 0);
+  assert.equal(h.state().recoveryPlan.action, 'needs_review');
 });
